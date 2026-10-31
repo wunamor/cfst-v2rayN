@@ -1,7 +1,7 @@
 ﻿param (
   [string]$BaseUrl = $env:CFST_CIDR_URL,
   [string]$OutFile = "data\ip.txt",
-  [int]$RetainN = 100
+  [int]$RetainN = 500
 )
 
 # 本脚本位于 scripts\ 子目录，项目根目录为其父级

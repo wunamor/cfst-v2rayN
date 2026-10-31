@@ -1,4 +1,10 @@
-﻿$Count = 30  # 统一配置：ping 生成结果并导入 v2rayN 的 IP 个数
+﻿# 统一配置：ping 生成结果并导入 v2rayN 的 IP 个数
+# 2026-10-31 定案：节点数是"摊薄的分母"，不是备胎数量。校园出口按【每个目的 IP 的 TLS 握手次数】
+# 判定（实测同一 IP：20 次独立握手 7/20 成功，1 次握手 + 20 个请求 20/20 成功），与 SNI / zone /
+# 端口均无关。摊到 1/30 时单 IP 的握手频次远低于阈值——历史上"能连续用 6 小时"的配置就是
+# 30 路摊薄 + v2rayN 负载均衡。曾经改成 8 并退化成单节点（策略组丢失）使用，等于把同样多的
+# 握手压到一个 IP，几分钟必死，已回退。
+$Count = 30
 
 # 载入根目录 .env（不进版本库）：每行 KEY=VALUE，注入当前进程环境变量
 # 优先级：已存在的环境变量 > .env（便于临时覆盖，如测试降级逻辑）
@@ -66,6 +72,14 @@ try {
 } catch {
   Write-Host "[ABORT] Gen-Sub 阶段失败（多为 .env 配置问题，此步无降级空间）: $_"
   exit 1
+}
+
+Write-Host ""
+Write-Host "[+] 更新节点存活台账 (data\node_life.csv)..."
+try {
+  & (Join-Path $PSScriptRoot "scripts\Check-Node-Life.ps1") | Out-Host
+} catch {
+  Write-Host "[WARN] 存活台账更新失败（不影响订阅生成）: $_"
 }
 
 Write-Host ""

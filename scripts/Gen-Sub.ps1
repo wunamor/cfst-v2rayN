@@ -1,7 +1,8 @@
 ﻿param (
-  [int]$TopN = 30,
+  [int]$TopN = 8,
   [string]$InputFile = "data\surviving_ips.txt",
   [string]$OutSub = "data\v2rayN_sub.txt",
+  [string]$MuxSubOut = "data\v2rayN_mux.txt",
   [string]$Domain = $env:CFST_VMESS_HOST,
   [string]$Uuid = $env:CFST_VMESS_UUID,
   [string]$Path = $env:CFST_VMESS_PATH,
@@ -66,10 +67,114 @@ if (-not [string]::IsNullOrWhiteSpace($RawLinks)) {
 }
 # -------------------------------------------
 
-$allList = @($vmessList) + @($rawList)
+# ---- v2rayN 策略组（自动摊薄到全部 CF 节点，默认开启）----
+# 实测（2026-10-21）：单个 CF IP 一旦承载真实浏览器流量，约 30-50 条连接后即被整 /32 黑洞；
+# 把流量按连接摊到 N 个出口，单个 IP 只承担 1/N，是当前唯一有效的客户端侧对策。
+# 这里在订阅尾部夹一条 v2rayn://policygroup/<base64url>，v2rayN 更新订阅时会自动创建/更新该组：
+#   SubChildItems = self   绑定"本订阅"（v2rayN 导入时自动替换成真实 subid）
+#   Filter = ^CF-          只纳入本轮生成的 CF 节点（别名前缀）
+#   MultipleLoad = N       策略类型（0 最稳定 / 1 故障转移 / 2 随机 / 3 负载均衡 / 4 最低负载）
+# 已在本机 v2rayN 7.25.6 实测通过：2026-10-21 11:32 订阅更新后自动生成 CFST-LB 组，
+# 组内 30 个节点、MultipleLoad=3、SubChildItems 已被解析成真实 subid。
+# 注意：上游 master 的 FmtHandler 已去掉 policygroup 分支，将来升级若不再识别，改在 GUI 手动建一次
+# （服务器列表右键 → 添加策略组 → 子项选本订阅 / 过滤 ^CF- / 类型 负载均衡）。
+$policyEnabled = ($env:CFST_POLICY_GROUP -eq '1')
+$policyLoad = 3
+if (-not [int]::TryParse($env:CFST_POLICY_LOAD, [ref]$policyLoad)) { $policyLoad = 3 }
+$policyFilter = $env:CFST_POLICY_FILTER
+if ([string]::IsNullOrWhiteSpace($policyFilter)) { $policyFilter = '^CF-' }
+$policyName = $env:CFST_POLICY_NAME
+if ([string]::IsNullOrWhiteSpace($policyName)) { $policyName = 'CFST-摊薄' }
+
+$groupList = @()
+if ($policyEnabled -and $vmessList.Count -ge 2) {
+  $groupJson = [ordered]@{
+    ConfigType    = 101
+    CoreType      = 2
+    ConfigVersion = 4
+    Remarks       = $policyName
+    ProtoExtraObj = [ordered]@{
+      SubChildItems = 'self'
+      Filter        = $policyFilter
+      MultipleLoad  = $policyLoad
+    }
+  } | ConvertTo-Json -Compress -Depth 6
+  $groupB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($groupJson)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+  $groupList += "v2rayn://policygroup/$groupB64"
+  Write-Host "[OK] 已追加 v2rayN 策略组: $policyName (策略 $policyLoad / 过滤 $policyFilter) —— 更新订阅后选它即可自动按连接摊薄"
+}
+
+$allList = @($vmessList) + @($rawList) + @($groupList)
 $finalText = $allList -join "`n"
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllText($OutPath, $finalText, $utf8NoBom)
 
-Write-Host "[OK] 订阅生成完成：vmess 优选 $($vmessList.Count) 个 (上限 $TopN) + 手动链接 $($rawList.Count) 个，写入 $OutPath"
+# ---- 整包 mux 订阅（v2rayN 的 ConfigType=Custom 订阅，独立文件，不动上面的链接订阅）----
+# 依据（2026-10-31 实测）：校园网的判据是"每个目的 IP 的 TLS 握手次数"（约 6~15 次/短窗口，
+# 延迟生效、概率性、会自愈），与 SNI、zone、端口均无关。实测同一 IP：20 次独立握手 7/20 成功，
+# 而 1 次握手 + 20 个请求 20/20 成功，relay 在链路上只数到 1 条 TLS 连接。
+# 因此把 30 个节点写进一份 Xray 配置、每个 outbound 开 mux，让每 IP 每轮只握手 1 次。
+# v2rayN 侧导入方式：该文件是 JSON 数组，v2rayN 会整份导入成 ConfigType=Custom 的配置
+# （源码 V2rayFmt.ResolveFull：只要有 inbounds + outbounds 即成立），inbound 端口必须与
+# v2rayN 的本地 socks 端口一致（默认 10808），否则系统代理指不过来。
+# CFST_MUX_SUB=0 可关闭；CFST_MUX_CONCURRENCY 默认 8；CFST_LOCAL_SOCKS_PORT 默认 10808。
+$muxSubOn = ($env:CFST_MUX_SUB -ne '0')
+$muxConcurrency = 8
+if ([int]::TryParse($env:CFST_MUX_CONCURRENCY, [ref]$muxConcurrency)) { } else { $muxConcurrency = 8 }
+if ($muxConcurrency -le 0) { $muxConcurrency = 8 }
+$localSocksPort = 10808
+if ([int]::TryParse($env:CFST_LOCAL_SOCKS_PORT, [ref]$localSocksPort)) { } else { $localSocksPort = 10808 }
+if ($localSocksPort -le 0) { $localSocksPort = 10808 }
+
+if ($muxSubOn -and $ips.Count -ge 1) {
+  $muxOutbounds = @()
+  foreach ($ip in $ips) {
+    $muxOutbounds += [ordered]@{
+      tag            = "CF-$timeStr-$ip"
+      protocol       = 'vmess'
+      settings       = [ordered]@{
+        vnext = @([ordered]@{
+          address = $ip
+          port    = 443
+          users   = @([ordered]@{ id = $Uuid; alterId = 0; security = 'auto' })
+        })
+      }
+      streamSettings = [ordered]@{
+        network      = 'ws'
+        security     = 'tls'
+        tlsSettings  = [ordered]@{ serverName = $Domain; allowInsecure = $false }
+        wsSettings   = [ordered]@{ path = $Path; host = $Domain }
+      }
+      mux            = [ordered]@{ enabled = $true; concurrency = $muxConcurrency; xudpConcurrency = 16; xudpProxyUDP443 = 'reject' }
+    }
+  }
+  $muxOutbounds += [ordered]@{ tag = 'direct'; protocol = 'freedom' }
+  $muxOutbounds += [ordered]@{ tag = 'block'; protocol = 'blackhole' }
+
+  $muxProfile = [ordered]@{
+    remarks  = 'CFST-AUTO-mux'
+    log      = [ordered]@{ loglevel = 'warning' }
+    inbounds = @([ordered]@{
+      tag      = 'socks-in'
+      listen   = '127.0.0.1'
+      port     = $localSocksPort
+      protocol = 'socks'
+      settings = [ordered]@{ auth = 'noauth'; udp = $true }
+      sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
+    })
+    outbounds = $muxOutbounds
+    routing   = [ordered]@{
+      domainStrategy = 'AsIs'
+      balancers      = @([ordered]@{ tag = 'lb'; selector = @('CF-'); strategy = [ordered]@{ type = 'roundRobin' } })
+      rules          = @([ordered]@{ type = 'field'; network = 'tcp,udp'; balancerTag = 'lb' })
+    }
+  }
+
+  $muxText = '[' + (ConvertTo-Json -InputObject $muxProfile -Depth 12) + ']'
+  $muxPath = Join-Path -Path $ProjectRoot -ChildPath $MuxSubOut
+  [System.IO.File]::WriteAllText($muxPath, $muxText, $utf8NoBom)
+  Write-Host "[OK] 整包 mux 订阅：$($ips.Count) 个 outbound (mux 并发 $muxConcurrency, 本地 socks $localSocksPort, roundRobin) -> $muxPath"
+}
+
+Write-Host "[OK] 订阅生成完成：vmess 优选 $($vmessList.Count) 个 (上限 $TopN) + 手动链接 $($rawList.Count) 个 + 策略组 $($groupList.Count) 个，写入 $OutPath"
 exit 0

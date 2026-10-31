@@ -18,7 +18,7 @@ CFST/
 ├── scripts/
 │   ├── Fetch-IP.ps1    # 拉取 CIDR 原始列表 → data\ip.txt
 │   ├── Ping-IP.ps1     # 黑名单过滤 + TCP Ping 测速，按延迟取 Top N → data\surviving_ips.txt
-│   └── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt
+│   └── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt）
 ├── data/               # 运行产物（不入库）
 └── temp/               # 临时文件（不入库）
 ```
@@ -76,13 +76,43 @@ powershell -ExecutionPolicy Bypass -File .\Main.ps1
 
 订阅地址：`http://127.0.0.1:22222/v2rayN_sub.txt`，在 v2rayN 中启用**定时更新订阅**即可获得持续优选。
 
+订阅内容默认 = 30 个 `vmess://` 节点（别名形如 `CF-1021-1107-104.26.14.72`）+ 1 行 `v2rayn://policygroup/...`（策略组定义）。
+
+另有一份**整包 mux 订阅** `http://127.0.0.1:22222/v2rayN_mux.txt`（`CFST_MUX_SUB=1` 时生成）：内容是**一份完整的 Xray 配置**，v2rayN 会整份导入成 `ConfigType=Custom` 的配置（名为 `CFST-AUTO-mux`），30 个 outbound 全部开 mux + `roundRobin` 均衡器。它在"减少每个 IP 的 TLS 握手次数"上比链接订阅更彻底，两条订阅可以随时切换，详见「校园网 DPI 对抗」。
+
+v2rayN 更新订阅时会**自动**建出名为 `CFST-LB` 的策略组（已在本机 7.25.6 实测：会把 `SubChildItems=self` 解析成本订阅 id，按 `Filter=^CF-` 收入本轮 30 个节点，类型 `负载均衡`/RoundRobin）。你只需要在服务器列表里**选中这个 `CFST-LB` 组**当当前节点，之后每轮换血自动跟着走。
+
+- 别选单个 CF 节点、也别把组改成"故障转移"——那等于所有浏览器流量压在一个 IP 上，几分钟必死（原因见「校园网 DPI 对抗」）
+- 也别用右键"生成组服务器"：它默认 **LeastPing（最稳定）**，会每 3 分钟把组内全部节点探测一遍，正是最典型的批量握手特征
+- 若某次 v2rayN 升级后这个组不再自动出现（上游 master 已删掉 `policygroup` 解析分支），手动建一次即可：右键 → 添加策略组 → 子项=本订阅 / 过滤 `^CF-` / 类型=负载均衡
+
 ### 4.（可选）定时自动重新测速
 
+本机实况：由 `\my_task\本地cfst自动执行` 负责（登录后延迟 1 小时首跑，之后每 6 小时一轮；`LogonType=Password`，跑在无桌面会话里，**不会弹窗**）。注意它带 `DisallowStartIfOnBatteries`，电池供电时不跑。
+
+如果要重新建任务，**不要**用下面这种写法（会弹黑窗，且开机补跑错过的轮次）：
+
 ```powershell
-# 每 6 小时重测一次：任务在笔记本上跑，人到哪、就以哪的网络出测速基准自动换血
+# ✗ 错误：交互身份下控制台窗口先于 -WindowStyle 创建 = 每次启动闪一个黑窗口
 schtasks /Create /SC HOURLY /MO 6 /TN "CFST-Update" ^
   /TR "powershell -ExecutionPolicy Bypass -File \"<项目根目录>\Main.ps1\"" /F
 ```
+
+正确做法是用 S4U 身份（后台会话，无桌面、无窗口、不存密码）：
+
+```powershell
+$root = '<项目根目录>'
+$act  = New-ScheduledTaskAction -Execute 'powershell.exe' `
+          -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$root\Main.ps1`"" -WorkingDirectory $root
+$trg  = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddHours(12) `
+          -RepetitionInterval (New-TimeSpan -Hours 6)
+$set  = New-ScheduledTaskSettingsSet -StartWhenAvailable:$false `
+          -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
+$prin = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Limited
+Register-ScheduledTask -TaskName 'CFST-Update' -Action $act -Trigger $trg -Settings $set -Principal $prin -Force
+```
+
+**同一套 `Main.ps1` 只许挂一条定时任务**：两条并存等于每 6 小时烧 60 个 IP，冷却池会成倍消耗（2026-10-23 清理过一次：当时 `InteractiveToken` 的任务在开机补跑时弹窗，与本机静默任务重复）。
 
 ## 源站部署（sing-box 双配置）
 
@@ -150,7 +180,7 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 ### 部署完的本地同步
 
 1. 两份配置的"权威值"回填 `.env`：配置一的 UUID → `CFST_VMESS_UUID`（留空时 `Main.ps1` 会在第 3 步 `[FAIL]` 中止，防止静默产出死订阅）；配置二的链接 → `CFST_RAW_LINKS`
-2. 跑 `Main.ps1`，v2rayN 更新订阅后验证：预期 30 个走 CF 的 vmess 优选 + 保底 reality 若干
+2. 跑 `Main.ps1`，v2rayN 更新订阅后验证：预期 8 个走 CF 的 vmess 优选（由 `Main.ps1` 顶部 `$Count` 决定）+ 保底 reality 若干
 3. 若优选节点全灭而 reality 正常：查源站链路三要素——域名是否橙云、证书是否过期、path 是否 `/`。reality 不受 CFST 测速和源站域名影响，作为兜底存在，这正是双配置的意义
 
 ## 订阅保鲜与故障隔离
@@ -159,10 +189,117 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 
 ### 保鲜策略
 
-- 换网络（家 ↔ 校园 ↔ 热点）后重跑一次 `Main.ps1`（约 40 秒），不同出口的最优 IP 集不同
-- 或挂上面的 6 小时计划任务，让订阅始终跟随当前网络换血
-- v2rayN 端配合"真连接延迟"批量测试 + 按延迟排序，秒级挑活节点
+- 换网络（家 ↔ 校园 ↔ 热点）后重跑一次 `Main.ps1`（约 1~3 分钟），不同出口的最优 IP 集不同
+- 挂计划任务，刷新间隔 **6 小时**、每轮 **30 个**（`$Count = 30`）——这个节奏算的是"每天消耗 120 个 ≤ 候选池 200 个"。**不要压到 20 分钟级**：8 个/20 分钟 = 576 个/天，会把 `burned_ips.txt` 冷却池烧穿，表现为"换不来新 IP"（2026-10-20 就是这么踩的）
+- **不要**在 v2rayN 里开"真连接延迟"批量测试/自动测速：实测 10 个并发握手能让整批 IP 在 30 秒内阵亡（见下节）
+- **已用 IP 轮换**：每个进入订阅的 IP 都会记入 `data\burned_ips.txt`（格式 `IP|时间戳`），在 `CFST_BURNED_TTL_HOURS`（默认 6 小时）内不再选用，保证每次重跑都是换血。冷却池凑不满 30 个时会按"最久未用优先"回补本轮刚探测存活的 IP（本次测速已证明它们解封）
+- **存活台账**：`Main.ps1` 每次跑完自动调用 `scripts\Check-Node-Life.ps1`，把本批 IP 记入 `data\node_life.csv`，并按 `IP,FirstSeen,LastAlive,FirstDead,Status,Misses` 逐次探测（纯 TCP，不触发拉黑）。连续 2 次探测失败才判死，避免误判。这是判断"某项优化到底有没有用"的唯一客观依据
 - **降级容错**：`Main.ps1` 拉取 CIDR 失败时自动改用缓存的 `data\ip.txt`、测速失败时自动改用缓存的 `surviving_ips.txt`（`[WARN]` 会标注缓存时间），只要不是"失败且无缓存"就保证订阅照常产出——网络抖动不再导致整条流水线中断
+
+### 校园网 DPI 对抗（实测结论，2026-10-31 定案）
+
+**症状**：`Main.ps1` 刚跑完节点可用，过一会**整批**一起失效；换手机热点立刻恢复。
+
+**判据已定案：校园网按"每个目的 IP 的 TLS 握手次数"记账**，与流量大小、SNI、zone、端口都无关。2026-10-31 的三组对照（同一校园出口、同一天）：
+
+| 实验 | 变量 | 结果 |
+|---|---|---|
+| 同一 IP，20 次独立 TLS 握手 | 握手次数 | **7/20 成功**（13 次被丢，`000/28` 超时） |
+| 同一 IP，**1 次握手 + 20 个 HTTP 请求**（keep-alive） | 握手次数 | **20/20 成功**，中继在链路上只数到 1 条 TLS 连接 |
+| ECH（外层 SNI=`cloudflare-ech.com`，明文里搜不到本域名） | 藏 SNI | **5~6/20 成功，比明文更差** → 校园看到 ECH 扩展就丢包 |
+| `pages.dev` / `www.cloudflare.com` / 本 zone，各挨 20 次握手 | 换 zone | 挨够次数后**整 IP:443 对所有 SNI 静默丢弃**（curl exit 35，TCP 仍通） |
+| CF 备用端口 8443 / 2053 / 2083 / 2096 | 换端口 | 全部超时（校园只放 443） |
+| `*.workers.dev` | 换共享 zone | 这条线路上直接握不上手（exit 35） |
+
+更早的观测（2026-10-20/21）仍然有效，作为补充：
+
+| 实验 | 结果 |
+|---|---|
+| 从未用于真实连接的 CF IP（抽样 40 个） | **40/40 存活** |
+| 单次 WS 握手（真实 SNI + 真实 path） | 180 秒后仍存活 → **单次触碰不触发** |
+| 1 个 IP 承载 Chrome 真实浏览 | **2~4 分钟内整 IP 黑洞** |
+| 摊到 1/30（30 路） | **历史长期可用的配置**，能连续跑满 6 小时周期 |
+| 源站证书（校园内取） | `Google Trust Services WE1`、TLS 1.3 → **没有 TLS 中间人**，判据是元数据 |
+
+由此得到四条硬结论：
+
+1. **判据是"每个目的 IP 的 TLS 握手次数"**（约 6~15 次/短窗口），不是字节量，不是"连接承载量"这种模糊说法，也不是域名。同一 IP 上握手 20 次必衰，握手 1 次打 20 个请求全绿。
+2. **两种封锁形态**：软封锁 = TCP 通、TLS 静默丢弃、概率性、延迟 1~2 分钟生效、几十分钟到数小时自愈；硬黑洞 = 整 `/32` 全端口静默（10-20 判死的 9 个 IP 次晨全部恢复）。
+3. **换 SNI / 换 zone / 换端口都无效**：封锁生效后是 IP 级、对所有 SNI 一视同仁；ECH 反而因为"这连接在藏东西"被优先丢弃。这三条老思路已作废。
+4. 因此**解法只有两个方向**：**摊薄**（节点数当分母，把握手分到更多 IP 上）和 **mux**（把多条流压进一条 TLS 连接，直接减少握手次数）。两者可叠加。
+
+| 层级 | 措施 | 位置 |
+|---|---|---|
+| **摊薄**（最关键） | `$Count = 30` + v2rayN **负载均衡**策略组，单 IP 只承担 1/30 的握手 | `Main.ps1` 顶部 / v2rayN |
+| **mux**（减握手） | 整包 mux 订阅：30 个 outbound 各开 `mux` + `roundRobin`，同一 IP 的多条流共用 1 次握手 | `data\v2rayN_mux.txt` |
+| 换血节奏 | 30 个/6 小时轮换；`burned_ips.txt` 冷却 6 小时 | 计划任务 / `Ping-IP.ps1` |
+| 不批量握手 | 关闭一切自动测速、"真连接延迟"批量测试 | v2rayN GUI |
+| 探测特征 | cfst 并发保持 `-n 32` | `Ping-IP.ps1` |
+| 量化观测 | `data\node_life.csv` 记录每批 IP 的实际存活时长 | `Check-Node-Life.ps1` |
+
+**mux 的真实边界（2026-10-31 实测，别抱不切实际的期望）**：
+
+- Xray 客户端开 `mux.enabled` 连**现有 sing-box 源站可用**（sing-box 认 mux.cool），源站**不需要任何改动**；实测 20 个请求在链路上只产生 1 条 TLS 连接。
+- 但 mux 连接**空闲约 10~30 秒即被回收**（实测 15 秒时复用、45 秒后必重连）。所以它的收益集中在**连续浏览 / 一屏几十条并发连接**的场景；如果两次访问间隔超过空闲窗口，仍然是一次新握手。
+- 换句话说：mux 能把"一个页面几十条连接"压成"每个节点 1 次握手"，但压不掉"每次重新开始浏览"的那一次。最终效果只能看 `node_life.csv`。
+
+**v2rayN 端两种接法（互不影响，可随时切）**：
+
+1. **链接订阅**（原有）：`http://127.0.0.1:22222/v2rayN_sub.txt`，30 个 vmess 节点 + 自动策略组 `CFST-LB`。
+   - 策略组类型必须是 **`负载均衡`**（RoundRobin，`EMultipleLoad = 3`）；默认由订阅尾部的 `v2rayn://policygroup/...` 自动创建
+   - 自动建不出来时手动补：服务器列表右键 → 添加策略组 → 子项=本订阅 / 过滤 `^CF-` / 类型=负载均衡
+   - **别用**右键"生成组服务器"：它默认 LeastPing，每 3 分钟探测全部节点 = 批量握手
+2. **整包 mux 订阅**（新增，推荐试用）：`http://127.0.0.1:22222/v2rayN_mux.txt`
+   - 文件是一份 Xray 完整配置（JSON 数组），v2rayN 会整份导入成 `ConfigType=Custom` 的配置，名为 `CFST-AUTO-mux`
+   - 30 个 outbound 全部 `mux.enabled`，`roundRobin` 均衡器，无需逐节点勾选（v2rayN 的 mux 是逐节点 `_node.MuxEnabled ?? false`，订阅链接带不了）
+   - **前提**：配置文件里的 socks inbound 端口必须等于 v2rayN 的本地监听端口（默认 10808）。改过本地端口的话，同步改 `.env` 的 `CFST_LOCAL_SOCKS_PORT` 后重跑 `Main.ps1`
+   - 切换方式：在 v2rayN 里选中 `CFST-AUTO-mux` 即可；想退回原方案就选 `CFST-LB`
+
+两个订阅都不影响 `CFST_RAW_LINKS` 的保底链接（仍在链接订阅里）。
+
+**观测与验证**（`data\node_life.csv`）：
+
+```powershell
+# 手动探测一次（只做 TCP，不会触发拉黑）
+.\scripts\Check-Node-Life.ps1 -NoRegister
+```
+
+- 若每批 30 个能撑满 6 小时周期、只有正在使用的少量 IP 死 → 摊薄生效，剩下只是损耗
+- 若切到 `CFST-AUTO-mux` 后 `FirstDead - FirstSeen` 明显变长 → mux 减握手生效
+- 若 30 路摊薄 + mux 下仍然几分钟成批全灭 → 才是校园策略真的变了，走「升级触发条件」
+- 想看某个 IP 到底撑了多久：台账里 `FirstDead - FirstSeen` 即下限（探测间隔内可能更早死亡）
+
+**已知不可行的路**（2026-10-31 全部实测排除，别再回头试）：
+
+| 思路 | 为什么不行 |
+|---|---|
+| ECH 隐藏 SNI | 校园看到 ECH 扩展就丢包，20 次只过 5~6 次，**比明文更差** |
+| 换 zone / 换子域名 / `*.workers.dev` | 封锁是 IP 级、对所有 SNI 一视同仁；`pages.dev`、`www.cloudflare.com` 挨够握手次数后一样死；`workers.dev` 在这条线路上直接握不上手 |
+| CF 备用端口（8443/2053/2083/2096） | 全部超时，校园只放 443 |
+| 公共 DoH（1.1.1.1 / 8.8.8.8:443） | 校园内不通（只有 `dns.alidns.com` 可用），任何依赖 DoH 的方案都不可行 |
+| Reality 保底 | `38.64.60.x` 在校园内是整 IP 黑洞（境外可达），换端口/协议都无效；拿到干净 VPS IP 前不再讨论 |
+
+TLS 分片、gRPC 在客户端侧同样改不了"握手次数"这个判据，暂不启用。
+
+**A/B 验证**（怀疑又被封时按序做，每步只改一个变量）：
+
+1. `Test-NetConnection <不通的节点IP> -Port 443` → 超时，而同订阅另一个节点通 = 单 IP 阵亡，属正常损耗
+2. 从 `data\result.csv` 里抽 20~40 个**从未使用过**的 IP 做 443 连接 → 通 = 出口只拉黑特定 `/32`，不是封段
+3. 若未使用的 IP 也大面积不通，才说明真的在封 CF 段，走下面「升级触发条件」
+
+> ⚠️ 不要在流水线里加"生成后用真实 SNI 逐个复核节点"的步骤。那种校验本身就是一次真实握手，虽然单次不触发，但成批复核就是最典型的团灭特征——宁可让用户撞上第一个坏节点由负载均衡切走，也不要主动去碰它。
+
+**2026-10-21 复盘：一次纯粹的配置漂移事故**。用户体感"国庆回来后 IP 被封得越来越快"，实测复盘发现三处改动叠加，全部可以回退：
+
+| 漂移 | 原状（能连续用 6 小时） | 事故态 | 归位 |
+|---|---|---|---|
+| 节点数 | `$Count = 30`（所有 commit 都是 30） | 未提交改动改成 8 | 改回 30 |
+| 客户端分摊 | 30 路负载均衡策略组 | v2rayN 10-11 升级后**策略组被删，无任何组** → 单节点扛全部 | 订阅自动带 `policygroup`（RoundRobin） |
+| 换血频率 | 6 小时（或登录时一次） | 10-20 14:46 新建 20 分钟计划任务 | 改回 6 小时 |
+
+教训：**"节点数""客户端是否真的在分摊""换血节奏"三者是乘性关系**，任何一项退化都会把单 IP 负载推到阈值以上；`node_life.csv` 里 10-20 15:06 起的第一波批量死亡，时间点正好是 20 分钟任务上线后的第一轮。
+
+
 
 ### 三级隔离诊断（节点半死/全死时按序排查）
 
@@ -174,7 +311,9 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 
 ### 升级触发条件
 
-只有当 cfst 在某网络下**存活率崩盘**（220 个候选活不到 5 个）才说明该网络真在封 CF 段，按序考虑：非 443 的 CF 支持端口（8443/2053/2087/2096，需同步改 Gen-Sub 端口与 cfst `-tp`）→ CF IPv6 段（`CFST_CIDR_URL` 换 v6 源）→ 纯靠 Reality 保底直连。
+只有当 cfst 在某网络下**存活率崩盘**（约 200 个候选活不到 30 个）才说明该网络真在封 CF 段，按序考虑：非 443 的 CF 支持端口（8443/2053/2087/2096，需同步改 Gen-Sub 端口与 cfst `-tp`）→ CF IPv6 段（`CFST_CIDR_URL` 换 v6 源）→ 纯靠 Reality 保底直连。
+
+注意区分：**个别 IP 阵亡是正常损耗**（它就是被用过的那几个），不是崩盘；判定崩盘看"每轮 30 个能不能凑齐、能撑多久"，数据在 `data\node_life.csv`。
 
 ## 排查提示
 

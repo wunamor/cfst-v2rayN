@@ -1,9 +1,11 @@
 ﻿param (
-  [int]$TargetCount = 30,
+  [int]$TargetCount = 8,
   [string]$IpFile = "data\ip.txt",
   [string]$OutCsv = "data\result.csv",
   [string]$OutRawIp = "data\surviving_ips.txt",
   [string]$ToxicPrefixes = $env:CFST_TOXIC_PREFIXES,
+  [string]$BurnedFile = "data\burned_ips.txt",
+  [int]$BurnedTtlHours = 0,
   [switch]$SkipClean,
   [switch]$AllowTransparentProxy
 )
@@ -16,6 +18,7 @@ $ipFilePath = Join-Path -Path $ProjectRoot -ChildPath $IpFile
 $csvPath = Join-Path -Path $ProjectRoot -ChildPath $OutCsv
 $rawIpPath = Join-Path -Path $ProjectRoot -ChildPath $OutRawIp
 $pingFile = Join-Path -Path $ProjectRoot -ChildPath "data\ip.ping.txt"
+$burnedPath = Join-Path -Path $ProjectRoot -ChildPath $BurnedFile
 
 # 毒瘤网段黑名单：逗号分隔的 IP 前缀数组（CFST_TOXIC_PREFIXES），按 StartsWith("前缀.") 匹配。
 # 过滤放在 Ping 阶段而非 Fetch 阶段：修改 .env 即时对既有缓存生效，不依赖拉取源可用性。
@@ -83,13 +86,61 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllText($pingFile, ($testLines -join "`n"), $utf8NoBom)
 # --------------------------------------------
 
+# ---------------- 已用 IP 轮换（反批量拉黑） ----------------
+# 校园网出口会对"真正承载过代理流量"的目的 IP 做整 IP 黑洞（轻则数分钟，重则数小时）。
+# 因此凡是进入过订阅的 IP 都在有效期内不再复用：每次重跑都是换血，而不是反复选中
+# 同一批刚解封的 IP（反复触碰会让它们更快进入长封禁）。
+if ($BurnedTtlHours -le 0) {
+  $ttlParsed = 0
+  if ([int]::TryParse($env:CFST_BURNED_TTL_HOURS, [ref]$ttlParsed) -and $ttlParsed -gt 0) { $BurnedTtlHours = $ttlParsed }
+  # 2026-10-21 实测：昨日被判死的 9 个 IP 次日全部自愈（黑洞只持续数小时，非永久）。
+  # 冷却期按"单轮消耗量"设定：历史上可长期连续使用的配置是 30 个 / 6 小时 = 120 个/天，
+  # 24h 冷却需要同时压住 120 个候选（池子约 200 个，勉强），6h 冷却只需压住 30 个，留足余量。
+  # 曾出现"换不来新 IP"是因为轮换被改成 20 分钟一轮（8 个/20 分钟 = 576 个/天 > 池容量）。
+  else { $BurnedTtlHours = 6 }
+}
+
+function Read-BurnedMap([string]$path, [int]$ttlHours) {
+  $map = @{}
+  if (!(Test-Path $path)) { return $map }
+  $now = Get-Date
+  foreach ($line in (Get-Content $path -ErrorAction SilentlyContinue)) {
+    $l = "$line".Trim()
+    if ([string]::IsNullOrWhiteSpace($l) -or $l.StartsWith('#')) { continue }
+    $parts = $l -split '[|\t]', 2
+    $ip = $parts[0].Trim()
+    if ([string]::IsNullOrWhiteSpace($ip)) { continue }
+    $ts = [datetime]::MinValue
+    if ($parts.Count -ge 2 -and [datetime]::TryParse($parts[1].Trim(), [ref]$ts)) {
+      if (($now - $ts).TotalHours -lt $ttlHours) { $map[$ip] = $ts }
+    }
+    else {
+      # 无时间戳的历史条目：视为刚写入，避免旧格式被一次性丢弃
+      $map[$ip] = $now
+    }
+  }
+  return $map
+}
+
+function Save-BurnedMap([string]$path, $map, [System.Text.Encoding]$enc) {
+  $lines = @($map.GetEnumerator() | Sort-Object { $_.Value } -Descending |
+    ForEach-Object { "{0}|{1}" -f $_.Key, $_.Value.ToString('yyyy-MM-dd HH:mm:ss') })
+  [System.IO.File]::WriteAllText($path, ($lines -join "`n"), $enc)
+}
+
+$burnedMap = Read-BurnedMap $burnedPath $BurnedTtlHours
+Write-Host "[INFO] 已用 IP 轮换: 历史记录 $($burnedMap.Count) 个（有效期 $BurnedTtlHours 小时，配置项 CFST_BURNED_TTL_HOURS），本轮不再选用"
+# ------------------------------------------------------------
+
 # 注意：故意不预删 surviving_ips.txt——测速失败时 Main.ps1 需要降级沿用旧存活列表；
 # 成功路径由 WriteAllLines 整体覆盖，不存在脏数据残留
 if (Test-Path $csvPath) { Remove-Item $csvPath -Force }
 
 # 通过管道向 stdin 喂入空行，自动满足 cfst.exe 结尾的“按下回车键退出”，无需人工干预
 # & 调用为同步串行：本行结束后才会继续往下执行
-'' | & $exePath -f $pingFile -tp 443 -dd -tl 300 -dn $TargetCount -o $csvPath
+# -n 32：把并发 SYN 从默认 200 降到 32，避免一次扫测就在出口设备上形成"批量探测"特征
+#        （纯 TCP 探测不会触发拉黑，但畸形的高并发突发仍可能被限速/标记）
+'' | & $exePath -f $pingFile -tp 443 -dd -tl 300 -n 32 -dn $TargetCount -o $csvPath
 
 if (!(Test-Path $csvPath)) {
   Write-Host "[FAIL] 测速执行失败，未生成 $OutCsv (cfst 退出码: $LASTEXITCODE)"
@@ -100,12 +151,42 @@ $csvData = Get-Content $csvPath | Select-Object -Skip 1 | Where-Object { $_.Trim
 $currentTime = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 
 if ($csvData) {
-  # 按延迟升序排序，仅保留前 $TargetCount 个优选 IP 写入存活列表
-  $topNodes = $csvData | Sort-Object { [double]$_.Ping } | Select-Object -First $TargetCount
+  # 排除历史已用 IP（CFST_BURNED_TTL_HOURS 小时内），再按延迟升序取前 $TargetCount 个
+  $candidates = @(@($csvData) | Where-Object { -not $burnedMap.ContainsKey(("$($_.IP)").Trim()) })
+  $skipped = @($csvData).Count - $candidates.Count
+
+  # 冷却池凑不满 $TargetCount 时按"最久未用优先"回补：本 csvData 里的 IP 刚通过 TCP 探测，
+  # 说明黑洞已解除（自愈）。不回补会让流水线在池子耗尽时直接失败（历史现象：换不来新 IP）。
+  $refilled = 0
+  if (@($candidates).Count -lt $TargetCount) {
+    $need = $TargetCount - @($candidates).Count
+    $healed = @(@($csvData) |
+      Where-Object { $burnedMap.ContainsKey(("$($_.IP)").Trim()) } |
+      Sort-Object { $burnedMap[("$($_.IP)").Trim()] } |
+      Select-Object -First $need)
+    if (@($healed).Count -gt 0) {
+      $candidates = @($candidates) + @($healed)
+      $refilled = @($healed).Count
+    }
+  }
+
+  $topNodes = $candidates | Sort-Object { [double]$_.Ping } | Select-Object -First $TargetCount
+
+  if (-not $topNodes) {
+    Write-Host "[FAIL] [$currentTime] 候选 IP 全部处于已用冷却期（$BurnedTtlHours 小时内用过），无可用新 IP。"
+    Write-Host "        可降低 CFST_BURNED_TTL_HOURS、扩大 CIDR 源，或等待冷却到期后重跑。"
+    exit 1
+  }
 
   [System.IO.File]::WriteAllLines($rawIpPath, @($topNodes | ForEach-Object { $_.IP }), $utf8NoBom)
 
-  Write-Host "[OK] [$currentTime] 测速完成，按延迟排序后保留前 $($topNodes.Count) 个优选节点 (上限 $TargetCount)："
+  # 本轮入选的 IP 立刻记为已用：下一次重跑必然换血，不会反复触碰同一批 IP
+  $stamp = Get-Date
+  foreach ($node in $topNodes) { $burnedMap[("$($node.IP)").Trim()] = $stamp }
+  Save-BurnedMap $burnedPath $burnedMap $utf8NoBom
+
+  Write-Host "[OK] [$currentTime] 测速完成，按延迟排序后保留前 $(@($topNodes).Count) 个优选节点 (上限 $TargetCount)："
+  Write-Host "     已用 IP 轮换: 排除冷却期内旧 IP $skipped 个，池中剩余候选 $($candidates.Count) 个$(if ($refilled -gt 0) { " (含 $refilled 个自愈回补)" })"
   foreach ($node in $topNodes) {
     Write-Host "  -> IP: $($node.IP) | 延迟: $($node.Ping) ms"
   }
