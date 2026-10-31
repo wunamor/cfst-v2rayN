@@ -30,6 +30,12 @@
 4. **代理（TUN 模式）污染优选测速**
    - 分析：`cfst.exe` 用 Go 裸 TCP 直连 `IP:443`，**不读取**系统代理 / PAC / `HTTP_PROXY` 环境变量，因此 v2rayN 的规则模式、全局模式（系统代理）都不影响测速。唯一例外是 **TUN/透明代理虚拟网卡**（v2rayN TUN、Clash TUN 等），它在路由层劫持全部流量，使测得的"延迟"实为到代理服务器的延迟，无人值守时会静默产出失真订阅。
    - 修法：`Ping-IP.ps1` 开头有"代理守卫"——检查默认路由 `0.0.0.0/0` 所在网卡是否为 TUN 类（`InterfaceDescription`/`Name` 匹配 `wintun|utun|tap|tun`），命中即 `[ABORT] exit 1`；确知无碍可加 `-AllowTransparentProxy` 强制继续。系统代理仅打 `[INFO]` 提示不拦截。日常挂机建议 v2rayN 用 PAC/规则模式而非 TUN 模式。Fetch 步骤走系统代理下载 CIDR 文本属正常，不影响测速。
+5. **`ConvertTo-Json` 把 `Get-Content` 的附加属性一起序列化，计划任务内存涨到 10 GB 且永不结束**
+   - 现象：计划任务 `\my_task\本地cfst自动执行` 跑到 Gen-Sub 后不退出，`powershell.exe` 单核 100%、内存一路涨到 10 GB（实测 17:00 那轮），订阅与台账都停止更新，且**没有任何报错**（无人值守时完全静默）。
+   - 根因：`Get-Content` 返回的字符串带 `PSPath` / `PSDrive` / `Provider` 等 **PSNoteProperty**。把它塞进 `ConvertTo-Json` 时，PowerShell 5.1 会把这些属性**连 PowerShell 自身的程序集元数据一起递归序列化**——实测单个 outbound 从约 700 字节膨胀到 **2.25 MB**（JSON 里能看到 `System.Management.Automation.dll`、`ModuleVersionId` 等），30 个 outbound 的整份配置序列化 CPU 打满、内存 GB 级增长且长时间不返回。
+   - 修法：拼 JSON 的数据一律用**干净字符串**——`Get-Content ... | ForEach-Object { $_.Trim() }`（`.Trim()` 返回新实例、不带附加属性），关键字段再 `[string]` 强转兜底；并在 `Gen-Sub.ps1` 里加体积守卫（单个 outbound > 4000 字符、或整份 > 200000 字符、或含 `PSPath` 即 `[FAIL] exit 1`），把"静默卡死"变成"立刻失败"。
+   - 排查手段：`ConvertTo-Json -InputObject <单个对象> -Compress` 打印长度，正常 < 1000；异常时把前 700 字符打出来就能看到 `PSPath`/`PSDrive`。
+   - 注意：pwsh 7 不复现（序列化规则不同），**必须用 `powershell.exe` 5.1 验证**——计划任务跑的就是 5.1。
 
 ## 工程约定
 - **禁止硬编码私密数据**：VMess UUID、伪装域名、CIDR 源地址、HTTP 端口一律读环境变量（`CFST_VMESS_UUID` / `CFST_VMESS_HOST` / `CFST_CIDR_URL` / `CFST_HTTP_PORT`）。本地私密值放根目录 `.env`（已被 `.gitignore` 排除），`.env.example` 为入库模板；Main.ps1 启动时自动把 `.env` 注入进程环境变量，子脚本读 `$env:` 默认值。缺关键变量时 `[FAIL] exit 1`，禁止静默回退到假值。

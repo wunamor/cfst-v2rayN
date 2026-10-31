@@ -29,7 +29,14 @@ $OutPath = Join-Path -Path $ProjectRoot -ChildPath $OutSub
 
 if (!(Test-Path $InputPath)) { Write-Host "[FAIL] 找不到输入文件: $InputPath"; exit 1 }
 
-$ips = Get-Content $InputPath | Where-Object { ![string]::IsNullOrWhiteSpace($_) } | Select-Object -First $TopN
+# 注意（2026-10-31 实测踩坑）：Get-Content 返回的字符串带 PSPath/PSDrive/Provider 等
+# 附加属性（PSNoteProperty）。直接塞进 ConvertTo-Json 时，PowerShell 5.1 会把这些属性
+# 连 PowerShell 自身的程序集元数据一起递归序列化 —— 单个 outbound 从 ~700 字节膨胀到
+# 2.25 MB，30 个 outbound 的整份配置序列化 CPU 打满、内存涨到 10 GB 且长时间不返回，
+# 最终把计划任务拖成僵尸进程。这里统一用 .Trim() 产出干净字符串（生成新实例、无附加属性），
+# 拼 mux 时再用 [string] 强转兜底。
+$ips = @(Get-Content $InputPath | Where-Object { ![string]::IsNullOrWhiteSpace($_) } |
+  ForEach-Object { $_.Trim() } | Select-Object -First $TopN)
 $vmessList = @()
 
 # 获取简短的时间格式，例如 0912-1405 (9月12日 14:05)
@@ -134,7 +141,7 @@ if ($muxSubOn -and $ips.Count -ge 1) {
       protocol       = 'vmess'
       settings       = [ordered]@{
         vnext = @([ordered]@{
-          address = $ip
+          address = [string]$ip
           port    = 443
           users   = @([ordered]@{ id = $Uuid; alterId = 0; security = 'auto' })
         })
@@ -170,7 +177,20 @@ if ($muxSubOn -and $ips.Count -ge 1) {
     }
   }
 
+  # 体积守卫：正常整份配置约 78 KB（压缩后约 29 KB）。若序列化结果异常膨胀（上面那类
+  # "字符串带附加属性"的回归会把单个 outbound 撑到 MB 级），宁可立刻 [FAIL] 中止，
+  # 也不要让计划任务卡在序列化里把内存吃到 10 GB、订阅停止更新却无人察觉。
+  $oneProbe = ConvertTo-Json -InputObject $muxOutbounds[0] -Depth 8 -Compress
+  if ($oneProbe.Length -gt 4000) {
+    Write-Host "[FAIL] mux 配置序列化异常：单个 outbound 达 $($oneProbe.Length) 字符（正常 < 1000），疑似字符串带附加属性，已中止"
+    exit 1
+  }
+
   $muxText = '[' + (ConvertTo-Json -InputObject $muxProfile -Depth 12) + ']'
+  if ($muxText.Length -gt 200000 -or $muxText.Contains('PSPath')) {
+    Write-Host "[FAIL] mux 配置体积异常：$($muxText.Length) 字符（正常约 78 KB），已中止"
+    exit 1
+  }
   $muxPath = Join-Path -Path $ProjectRoot -ChildPath $MuxSubOut
   [System.IO.File]::WriteAllText($muxPath, $muxText, $utf8NoBom)
   Write-Host "[OK] 整包 mux 订阅：$($ips.Count) 个 outbound (mux 并发 $muxConcurrency, 本地 socks $localSocksPort, roundRobin) -> $muxPath"
