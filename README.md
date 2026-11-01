@@ -253,6 +253,11 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
    - 文件是一份 Xray 完整配置（JSON 数组），v2rayN 会整份导入成 `ConfigType=Custom` 的配置，名为 `CFST-AUTO-mux`
    - 30 个 outbound 全部 `mux.enabled`，`roundRobin` 均衡器，无需逐节点勾选（v2rayN 的 mux 是逐节点 `_node.MuxEnabled ?? false`，订阅链接带不了）
    - **前提**：配置文件里的 socks inbound 端口必须等于 v2rayN 的本地监听端口（默认 10808）。改过本地端口的话，同步改 `.env` 的 `CFST_LOCAL_SOCKS_PORT` 后重跑 `Main.ps1`
+   - **分流（2026-11-01 新增，默认开启）**：v2rayN 对 `ConfigType=Custom` 整包配置**不会注入任何路由**（实测 `binConfigs\config.json` 里只有脚本自己写的兜底规则），所以 GUI 里的「路由规则」对这条订阅完全无效——不加分流的话国内站点会全部绕道 CF 节点。现在由 `Gen-Sub.ps1` **只读**读取 v2rayN 的预设（`guiNDB.db` → `RoutingItem.RuleSet`，默认 `V4-绕过大陆(Whitelist)`）并转成 Xray 规则写进配置，**单一维护口径**：以后在 GUI 增删路由，下一轮生成自动带上（想立刻生效就手动跑一次 `Main.ps1`）。
+     - 相关变量：`CFST_MUX_ROUTE`（0=关闭，退回全部走均衡器）、`CFST_V2RAYN_DB`（guiNDB.db 路径）、`CFST_V2RAYN_ROUTING`（预设名，支持子串匹配）
+     - 读不到预设/python/DB 时降级为内置最小分流（`geoip:private` + `geoip:cn` + `geosite:cn` 直连），订阅照常生成，控制台打 `[WARN]`
+     - 转换注意：v2rayN 的规则语义是「**(Domain 或 IP 或 进程名) 与 Port 与 Protocol**」，而 Xray 单条规则内 `domain` 与 `ip` 是**与**关系。所以同时写了域名和 IP 的规则会被**拆成两条**，否则永远匹配不上（实测：自建站域名解析到规则里的 IP 仍被丢给均衡器走了节点）
+     - geo 规则依赖 `XRAY_LOCATION_ASSET`（v2rayN 会自动设成自己的 `bin` 目录），单独用 `xray -test` 验证时要手动设
    - 切换方式：在 v2rayN 里选中 `CFST-AUTO-mux` 即可；想退回原方案就选 `CFST-LB`
 
 两个订阅都不影响 `CFST_RAW_LINKS` 的保底链接（仍在链接订阅里）。

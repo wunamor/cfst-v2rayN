@@ -133,6 +133,128 @@ $localSocksPort = 10808
 if ([int]::TryParse($env:CFST_LOCAL_SOCKS_PORT, [ref]$localSocksPort)) { } else { $localSocksPort = 10808 }
 if ($localSocksPort -le 0) { $localSocksPort = 10808 }
 
+# ---- mux 配置的分流规则（复用 v2rayN 的路由预设）----
+# 2026-11-01 实测：v2rayN 对 ConfigType=Custom 的整包配置**不会注入任何路由**
+# （binConfigs\config.json 里只有我们写的那条兜底规则），所以在 GUI 里改"路由规则"
+# 对 mux 订阅完全无效——国内站点会全部绕道 CF 节点，又慢又浪费握手额度。
+# 这里直接读 v2rayN 的预设（guiNDB.db → RoutingItem.RuleSet）转成 Xray 规则写进配置：
+# 单一维护口径，以后在 GUI 里增删规则，下一轮生成自动带上。
+# CFST_MUX_ROUTE=0 关闭分流（退回"全部走均衡器"）；CFST_V2RAYN_DB 指向 guiNDB.db；
+# CFST_V2RAYN_ROUTING 指定预设名（默认 V4-绕过大陆(Whitelist)）。
+$muxRouteOn = ($env:CFST_MUX_ROUTE -ne '0')
+$v2rayNDb = $env:CFST_V2RAYN_DB
+$v2rayNRouting = $env:CFST_V2RAYN_ROUTING
+if ([string]::IsNullOrWhiteSpace($v2rayNRouting)) { $v2rayNRouting = 'V4-绕过大陆(Whitelist)' }
+
+# 用 python 只读打开 guiNDB.db（实测可与运行中的 v2rayN 共存，不加锁不复制），
+# 输出经过裁剪的规则 JSON（只保留条件字段与 outbound，去掉中文 Remarks 以免编码问题）。
+function Get-V2rayNRoutingRules {
+  param([string]$DbPath, [string]$Preset)
+  $py = @'
+import sqlite3, json, sys
+sys.stdout.reconfigure(encoding="utf-8")
+db, preset = sys.argv[1], sys.argv[2]
+con = sqlite3.connect("file:" + db + "?mode=ro", uri=True)
+cur = con.cursor()
+cur.execute("select RuleSet from RoutingItem where Remarks = ?", (preset,))
+row = cur.fetchone()
+if row is None:
+    cur.execute("select Remarks, RuleSet from RoutingItem")
+    for remarks, ruleset in cur.fetchall():
+        if preset.lower() in str(remarks).lower():
+            row = (ruleset,)
+            break
+con.close()
+if row is None:
+    sys.exit(3)
+out = []
+for r in json.loads(row[0]):
+    if not r.get("Enabled", True):
+        continue
+    item = {"outbound": str(r.get("OutboundTag") or "")}
+    for src, dst in (("Domain", "domain"), ("Ip", "ip"), ("Protocol", "protocol")):
+        v = r.get(src)
+        if isinstance(v, str):
+            v = [v]
+        if isinstance(v, list):
+            v = [str(x).strip() for x in v if str(x).strip() != ""]
+            if v:
+                item[dst] = v
+    for src, dst in (("Port", "port"), ("Network", "network")):
+        v = str(r.get(src) or "").strip()
+        if v:
+            item[dst] = v
+    out.append(item)
+print(json.dumps(out, ensure_ascii=True))
+'@
+  $raw = @($py | & python - $DbPath $Preset 2>&1 | ForEach-Object { "$_" })
+  if ($LASTEXITCODE -ne 0) { return $null }
+  $text = ($raw | Where-Object { $_.TrimStart().StartsWith('[') } | Select-Object -Last 1)
+  if ([string]::IsNullOrWhiteSpace($text)) { return $null }
+  try { return @($text | ConvertFrom-Json) } catch { return $null }
+}
+
+$routeRules = @()
+$routeSource = 'none'
+if ($muxRouteOn) {
+  $rawRules = $null
+  if (-not [string]::IsNullOrWhiteSpace($v2rayNDb) -and (Test-Path $v2rayNDb)) {
+    $rawRules = Get-V2rayNRoutingRules -DbPath $v2rayNDb -Preset $v2rayNRouting
+  }
+  if ($rawRules -and @($rawRules).Count -ge 3) {
+    $nDirect = 0; $nProxy = 0; $nBlock = 0
+    foreach ($r in $rawRules) {
+      # v2rayN 的规则语义是「(Domain 或 IP 或 进程名) 与 Port 与 Protocol」
+      # （GUI 原话见规则编辑窗口右上角），而 Xray 单条规则内 domain 与 ip 是**与**关系。
+      # 实测：XShell 那条同时写了 domain:774822.xyz 与 ip:121.41.31.91，目标域名解析到该 IP
+      # 仍不匹配、被丢给均衡器走了 CF 节点。所以这里按「或」拆成两条（domain 一条、ip 一条），
+      # Port/Network/Protocol 作为公共条件各自保留。
+      # 注意：局部变量名不能叫 $ips —— 那是主流程的存活 IP 列表（PowerShell 变量不分大小写），
+      # 遮蔽后 mux 块会被静默跳过（踩过：只生成了链接订阅，mux 文件停在上一轮）。
+      $ruleDomains = $null; $ruleIps = $null; $ruleProtocols = $null
+      if ($r.PSObject.Properties.Name -contains 'domain') { $ruleDomains = @($r.domain) }
+      if ($r.PSObject.Properties.Name -contains 'ip') { $ruleIps = @($r.ip) }
+      if ($r.PSObject.Properties.Name -contains 'protocol') { $ruleProtocols = @($r.protocol) }
+      $extra = [ordered]@{}
+      if ($r.PSObject.Properties.Name -contains 'port') { $extra['port'] = [string]$r.port }
+      if ($r.PSObject.Properties.Name -contains 'network') { $extra['network'] = [string]$r.network }
+      if ($ruleProtocols -and $ruleProtocols.Count -gt 0) { $extra['protocol'] = $ruleProtocols }
+
+      $branches = @()
+      if ($ruleDomains -and $ruleDomains.Count -gt 0) { $branches += @{ Field = 'domain'; Values = $ruleDomains } }
+      if ($ruleIps -and $ruleIps.Count -gt 0) { $branches += @{ Field = 'ip'; Values = $ruleIps } }
+      if ($branches.Count -eq 0 -and $extra.Count -gt 0) { $branches += @{ Field = $null; Values = $null } }
+      if ($branches.Count -eq 0) { continue }
+
+      foreach ($b in $branches) {
+        $rule = [ordered]@{ type = 'field' }
+        if ($b.Field) { $rule[$b.Field] = $b.Values }
+        foreach ($k in $extra.Keys) { $rule[$k] = $extra[$k] }
+        switch ([string]$r.outbound) {
+          'direct' { $rule['outboundTag'] = 'direct'; $nDirect++ }
+          'block' { $rule['outboundTag'] = 'block'; $nBlock++ }
+          default { $rule['balancerTag'] = 'lb'; $nProxy++ }
+        }
+        $routeRules += $rule
+      }
+    }
+    $routeSource = "v2rayN:$v2rayNRouting"
+    Write-Host "[OK] mux 分流: 复用 v2rayN 预设 '$v2rayNRouting' 的 $($routeRules.Count) 条规则（直连 $nDirect / 走节点 $nProxy / 拦截 $nBlock）"
+  }
+  else {
+    # 降级：读不到预设也不能让订阅挂掉，用最小分流（内网 + 中国 IP/域名直连）
+    $routeRules = @(
+      [ordered]@{ type = 'field'; ip = @('geoip:private'); outboundTag = 'direct' },
+      [ordered]@{ type = 'field'; ip = @('geoip:cn'); outboundTag = 'direct' },
+      [ordered]@{ type = 'field'; domain = @('geosite:cn'); outboundTag = 'direct' }
+    )
+    $routeSource = 'builtin-fallback'
+    Write-Host "[WARN] 读不到 v2rayN 路由预设（CFST_V2RAYN_DB 未配置 / DB 不存在 / python 不可用），已回退内置最小分流：内网 + 中国 IP/域名直连"
+  }
+}
+# 兜底：其余全部走 30 节点负载均衡（Whitelist 语义：只有明确列出的才直连）
+$routeRules += [ordered]@{ type = 'field'; network = 'tcp,udp'; balancerTag = 'lb' }
+
 if ($muxSubOn -and $ips.Count -ge 1) {
   $muxOutbounds = @()
   foreach ($ip in $ips) {
@@ -171,9 +293,10 @@ if ($muxSubOn -and $ips.Count -ge 1) {
     })
     outbounds = $muxOutbounds
     routing   = [ordered]@{
-      domainStrategy = 'AsIs'
+      # IPIfNonMatch：让 geoip:cn / 预设里的 IP 规则对"域名目标"也生效（先解析再匹配 IP 段）
+      domainStrategy = 'IPIfNonMatch'
       balancers      = @([ordered]@{ tag = 'lb'; selector = @('CF-'); strategy = [ordered]@{ type = 'roundRobin' } })
-      rules          = @([ordered]@{ type = 'field'; network = 'tcp,udp'; balancerTag = 'lb' })
+      rules          = @($routeRules)
     }
   }
 
@@ -193,7 +316,7 @@ if ($muxSubOn -and $ips.Count -ge 1) {
   }
   $muxPath = Join-Path -Path $ProjectRoot -ChildPath $MuxSubOut
   [System.IO.File]::WriteAllText($muxPath, $muxText, $utf8NoBom)
-  Write-Host "[OK] 整包 mux 订阅：$($ips.Count) 个 outbound (mux 并发 $muxConcurrency, 本地 socks $localSocksPort, roundRobin) -> $muxPath"
+  Write-Host "[OK] 整包 mux 订阅：$($ips.Count) 个 outbound (mux 并发 $muxConcurrency, 本地 socks $localSocksPort, roundRobin, 分流 $routeSource) -> $muxPath"
 }
 
 Write-Host "[OK] 订阅生成完成：vmess 优选 $($vmessList.Count) 个 (上限 $TopN) + 手动链接 $($rawList.Count) 个 + 策略组 $($groupList.Count) 个，写入 $OutPath"
