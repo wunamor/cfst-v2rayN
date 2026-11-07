@@ -293,11 +293,18 @@ if ($muxSubOn -and $ips.Count -ge 1) {
   $muxOutbounds += [ordered]@{ tag = 'direct'; protocol = 'freedom' }
   $muxOutbounds += [ordered]@{ tag = 'block'; protocol = 'blackhole' }
 
+  # 主入口用 mixed 而不是 socks（2026-11-07 定案）。
+  # 依据：v2rayN 自己生成的所有 inbound 都是 mixed（源码
+  # ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs：
+  # `inbound.protocol = nameof(EInboundProtocol.mixed)`），即"同一个端口同时说 SOCKS 和 HTTP"。
+  # 我们这份整包配置覆盖了它的 inbounds，若这里写 socks，就变成"只有 mux 配置不认 HTTP"，
+  # opencode 这类只认 HTTP 代理的程序一换节点就废。写成 mixed 后：选 mux 配置是 mixed（隧道），
+  # 选任意普通节点是 v2rayN 的 mixed（那个节点），两边都是 127.0.0.1:10808，一个端口通吃。
   $muxInbounds = @([ordered]@{
     tag      = 'socks-in'
     listen   = '127.0.0.1'
     port     = $localSocksPort
-    protocol = 'socks'
+    protocol = 'mixed'
     settings = [ordered]@{ auth = 'noauth'; udp = $true }
     sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
   })

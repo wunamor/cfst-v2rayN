@@ -157,6 +157,29 @@ $waitLogged = $false
 # = 一次 TLS 握手。这是本项目真正要压到 0 的量，直接写进健康日志。
 $tuples = @{}
 $winNewConn = 0
+$pausedForProfile = $false
+
+# ---- 当前 v2rayN 配置守卫（2026-11-07）----
+# 用户不总是在校园网：切到别的节点/订阅后，30 路心跳会白烧那个节点的流量，
+# 而且 alive 恒为 0（节点 IP 集合对不上），还会把 backoff 一路拉高。
+# 判据用 binConfigs\config.json 的 remarks —— 我们那份整包配置固定是 CFST-AUTO-mux。
+$V2rayNConfigPath = $env:CFST_V2RAYN_CONFIG
+if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath)) {
+  $dbPath = $env:CFST_V2RAYN_DB
+  if (-not [string]::IsNullOrWhiteSpace($dbPath)) {
+    # <root>\guiConfigs\guiNDB.db -> <root>\binConfigs\config.json
+    $V2rayNConfigPath = Join-Path (Split-Path (Split-Path $dbPath -Parent) -Parent) 'binConfigs\config.json'
+  }
+}
+
+function Test-MuxProfileActive {
+  # 读不到 / 解析失败时一律返回 $true：宁可继续心跳，也不要因为守卫误判而静默停摆
+  try {
+    if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath) -or -not (Test-Path $V2rayNConfigPath)) { return $true }
+    $raw = Get-Content $V2rayNConfigPath -Raw -ErrorAction Stop
+    return ($raw -match '"remarks"\s*:\s*"CFST-AUTO-mux"')
+  } catch { return $true }
+}
 
 while ($true) {
   if (-not (Test-SocksReady)) {
@@ -169,6 +192,26 @@ while ($true) {
     continue
   }
   $waitLogged = $false
+
+  # 每 10 轮复查一次当前跑的是不是 mux 配置：切到别的节点就暂停，换回来自动恢复
+  if (($round % 10) -eq 0) {
+    if (-not (Test-MuxProfileActive)) {
+      if (-not $pausedForProfile) {
+        Write-Host "[PAUSE] v2rayN 当前配置不是 CFST-AUTO-mux（切到别的节点了），心跳暂停，每 60s 复查"
+        Write-Health "[PAUSE] 当前配置不是 mux，心跳暂停（不白烧当前节点的流量）"
+        $pausedForProfile = $true
+      }
+      Start-Sleep -Seconds 60
+      continue
+    }
+    if ($pausedForProfile) {
+      Write-Host "[RESUME] 已切回 CFST-AUTO-mux，心跳恢复"
+      Write-Health "[RESUME] 已切回 mux 配置，心跳恢复（指纹表重建）"
+      $pausedForProfile = $false
+      $nodeIps = Get-NodeIps
+      $tuples = @{}
+    }
+  }
 
   $round++
   # 换血后节点集合变了，旧指纹才作废。

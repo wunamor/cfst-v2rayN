@@ -13,8 +13,10 @@
 #     校园网内直连 100% 超时；走隧道 api.opencode.ai 404/1.3s（到达）、
 #     opencode/deepseek-v4.1-flash-free 一次真实对话 10.1s 拿到回复。
 #   - opencode 是 Bun 编译的原生二进制：fetch 认 HTTPS_PROXY / http_proxy，
-#     但 SOCKS 直接报 UnsupportedProxyProtocol —— 所以必须用 Gen-Sub 生成的
-#     HTTP 入口（默认 127.0.0.1:10809，见 CFST_LOCAL_HTTP_PORT）。
+#     但 SOCKS 直接报 UnsupportedProxyProtocol —— 所以它必须走一个"说 HTTP"的端口。
+#     这里用 127.0.0.1:10808：v2rayN 生成的 inbound 全是 mixed（SOCKS+HTTP 同端口，
+#     见 ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs），我们生成的
+#     mux 整包配置也把 10808 写成 mixed，所以**换到任意节点都还在**（2026-11-07 定案）。
 #   - 必须同时设 NO_PROXY：opencode 的客户端要访问它自己起的 localhost API，
 #     不设 NO_PROXY 会把内部调用一起代理掉，表现为"模型列表 0 条"（踩过）。
 #
@@ -40,8 +42,12 @@ if (Test-Path $envFile) {
 }
 
 if ($Port -le 0) {
+  # 默认用 10808（v2rayN 的主监听端口）。依据：v2rayN 生成的 inbound 全是 mixed
+  # （同时支持 SOCKS 与 HTTP），所以无论当前选的是 CFST-AUTO-mux 还是任意普通节点，
+  # 10808 都在、都能当 HTTP 代理用。10809（CFST_LOCAL_HTTP_PORT）只是备用入口。
+  $Port = 10808
   $p = 0
-  if ([int]::TryParse($env:CFST_LOCAL_HTTP_PORT, [ref]$p) -and $p -gt 0) { $Port = $p } else { $Port = 10809 }
+  if ([int]::TryParse($env:CFST_OPENCODE_PROXY_PORT, [ref]$p) -and $p -gt 0) { $Port = $p }
 }
 
 $proxyUrl = "http://127.0.0.1:$Port"
