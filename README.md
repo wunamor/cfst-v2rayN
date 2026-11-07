@@ -12,13 +12,16 @@
 CFST/
 ├── Main.ps1            # 主控脚本（唯一入口，串行调度三个子模块）
 ├── Start-Server.vbs    # 静默启动本地 HTTP 订阅服务
+├── Start-KeepAlive.vbs # 静默启动 mux 心跳保活守护
 ├── cfst.exe            # CloudflareSpeedTest（第三方，需自行下载，不入库）
 ├── .env                # 私密配置（不入库，见下方"配置"）
 ├── .env.example        # 配置模板
 ├── scripts/
 │   ├── Fetch-IP.ps1    # 拉取 CIDR 原始列表 → data\ip.txt
 │   ├── Ping-IP.ps1     # 黑名单过滤 + TCP Ping 测速，按延迟取 Top N → data\surviving_ips.txt
-│   └── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt）
+│   ├── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt）
+│   ├── Check-Node-Life.ps1  # 存活台账（纯 TCP，看不见软封锁）
+│   └── Keep-Mux-Alive.ps1   # mux 心跳保活：把 30 条会话一直吊住，每个 IP 只握 1 次手
 ├── data/               # 运行产物（不入库）
 └── temp/               # 临时文件（不入库）
 ```
@@ -49,6 +52,10 @@ Copy-Item .env.example .env
 | `CFST_TOXIC_PREFIXES` | 毒瘤网段黑名单：逗号分隔 IP 前缀数组，**Ping 阶段**过滤（改完即时对缓存生效，无需重新拉取） | `162.159,162.158,108.162,172.66` |
 | `CFST_SKIP_CLEAN` | `1` 跳过毒瘤网段过滤（试水用；TCP Ping 无法识别 WARP 死段，慎用） | `0` |
 | `CFST_RAW_LINKS` | 手动维护的节点原始链接（`vmess://`、`vless://` 等，`;` 分隔多条），原样合入订阅；协议头校验，内容透传 | `vless://...` |
+| `CFST_KEEPALIVE` | `1` 启用 mux 心跳保活（默认），`0` 关闭 | `1` |
+| `CFST_KEEPALIVE_INTERVAL` | 心跳间隔（秒），**必须小于 mux 会话空闲存活窗口（实测约 9 秒）**，建议 6 | `6` |
+| `CFST_KEEPALIVE_CONCURRENCY` | 每轮并发请求数 = 要保活的 mux 会话数，应与节点数一致 | `30` |
+| `CFST_KEEPALIVE_TARGET` | 心跳目标域名，必须走均衡器（不能是自己的源站域名） | `cp.cloudflare.com` |
 
 ### 安全注意
 
@@ -72,7 +79,13 @@ powershell -ExecutionPolicy Bypass -File .\Main.ps1
 
 双击 `Start-Server.vbs`（静默后台，无窗口）。HTTP 根即 `data\` 目录。
 
-### 3. v2rayN 订阅
+### 3. 启动 mux 心跳保活
+
+双击 `Start-KeepAlive.vbs`（静默后台，无窗口）。
+
+它每 6 秒经本地 socks 打 30 个并发请求，把 `CFST-AUTO-mux` 那 30 条 mux 会话一直吊住——这样每个 CF IP 在整个周期里只握 1 次手。只在你使用 `CFST-AUTO-mux` 整包订阅时才有意义（用 `CFST-LB` 链接订阅时开着也无害，只是白耗流量）。健康数据写 `data\mux_health.log`。
+
+### 4. v2rayN 订阅
 
 订阅地址：`http://127.0.0.1:22222/v2rayN_sub.txt`，在 v2rayN 中启用**定时更新订阅**即可获得持续优选。
 
@@ -86,7 +99,7 @@ v2rayN 更新订阅时会**自动**建出名为 `CFST-LB` 的策略组（已在�
 - 也别用右键"生成组服务器"：它默认 **LeastPing（最稳定）**，会每 3 分钟把组内全部节点探测一遍，正是最典型的批量握手特征
 - 若某次 v2rayN 升级后这个组不再自动出现（上游 master 已删掉 `policygroup` 解析分支），手动建一次即可：右键 → 添加策略组 → 子项=本订阅 / 过滤 `^CF-` / 类型=负载均衡
 
-### 4.（可选）定时自动重新测速
+### 5.（可选）定时自动重新测速
 
 本机实况：由 `\my_task\本地cfst自动执行` 负责（登录后延迟 1 小时首跑，之后每 6 小时一轮；`LogonType=Password`，跑在无桌面会话里，**不会弹窗**）。注意它带 `DisallowStartIfOnBatteries`，电池供电时不跑。
 
@@ -235,13 +248,27 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 | 换血节奏 | 30 个/6 小时轮换；`burned_ips.txt` 冷却 6 小时 | 计划任务 / `Ping-IP.ps1` |
 | 不批量握手 | 关闭一切自动测速、"真连接延迟"批量测试 | v2rayN GUI |
 | 探测特征 | cfst 并发保持 `-n 32` | `Ping-IP.ps1` |
-| 量化观测 | `data\node_life.csv` 记录每批 IP 的实际存活时长 | `Check-Node-Life.ps1` |
+| 量化观测 | `data\node_life.csv` 记录 TCP 存活；`data\mux_health.log` 记录真实可用性（心跳成功率） | `Check-Node-Life.ps1` / `Keep-Mux-Alive.ps1` |
 
-**mux 的真实边界（2026-10-31 实测，别抱不切实际的期望）**：
+**mux 的真实边界（2026-11-07 实测修正）**：
 
 - Xray 客户端开 `mux.enabled` 连**现有 sing-box 源站可用**（sing-box 认 mux.cool），源站**不需要任何改动**；实测 20 个请求在链路上只产生 1 条 TLS 连接。
-- 但 mux 连接**空闲约 10~30 秒即被回收**（实测 15 秒时复用、45 秒后必重连）。所以它的收益集中在**连续浏览 / 一屏几十条并发连接**的场景；如果两次访问间隔超过空闲窗口，仍然是一次新握手。
-- 换句话说：mux 能把"一个页面几十条连接"压成"每个节点 1 次握手"，但压不掉"每次重新开始浏览"的那一次。最终效果只能看 `node_life.csv`。
+- 但 mux 连接**空闲约 9 秒就被回收**（实测：发完 30 路并发后 +9 秒 29 条掉到 9 条、+24 秒只剩 1 条）。早先记的"15 秒复用、45 秒重连"偏乐观。
+- 换句话说：mux 能把"一个页面几十条连接"压成"每个节点 1 次握手"，但**压不掉"两次点击之间的空档"**——点一下、看几秒、再点，中间那段空闲就足以让会话全部死掉，下一轮页面又是 30 次握手。
+- 所以 **mux 必须配心跳保活才有意义**，见下节。
+
+**心跳保活（`scripts\Keep-Mux-Alive.ps1` + `Start-KeepAlive.vbs`，2026-11-07 新增）**：
+
+思路是把 30 条 mux 会话**一直吊住**，让每个 CF IP 在整个 6 小时周期里只握 1 次手。
+
+- 每 `CFST_KEEPALIVE_INTERVAL`（默认 6 秒，**必须 < 9 秒**）用 `curl.exe --parallel --parallel-max 30 -H "Connection: close"` 经 `socks5h://127.0.0.1:<CFST_LOCAL_SOCKS_PORT>` 打 30 个并发请求，靠 roundRobin 各命中一个 outbound、各续一条会话
+- `Connection: close` 不能省：否则 curl 复用连接，30 个 URL 只发出几个请求，剩下的 outbound 照样饿死
+- **实测效果**：30 路并发 → 峰值 30 条连接 / 28 个不同节点；每 6 秒一轮连跑 110 秒，节点集合 **100% 重合**（同一批节点在复用，没有产生新握手）
+- **目标域名必须走均衡器**：默认 `http://cp.cloudflare.com/generate_204`（`CFST_KEEPALIVE_TARGET` 可改）。**绝不能用自己的源站域名**——它命中路由里的直连规则（XShell），直连不经过隧道，等于没心跳（踩过：发 30 个请求，到节点的连接数 0）
+- **自适应退避**：连续成功率低于 80% 时按 2/4/8 倍拉长间隔。实测 30 路 × 6 秒猛打约 5 分钟后整条链路连 google 一起超时，退避是保命的
+- **健康日志** `data\mux_health.log`（每 10 轮一行，>2MB 自动轮转）——这是现在**唯一能反映"隧道到底能不能用"的判据**（`node_life.csv` 只测 TCP，看不见软封锁）
+- 启动：双击 `Start-KeepAlive.vbs`（静默，无窗口）；`CFST_KEEPALIVE=0` 关闭
+- 代价：30 个极小请求 / 6 秒 ≈ 5 req/s、约 150 MB/天，走源站出口。若嫌重，把 `CFST_KEEPALIVE_CONCURRENCY` 调小（代价是只保住部分节点）
 
 **v2rayN 端两种接法（互不影响，可随时切）**：
 
@@ -262,16 +289,21 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 
 两个订阅都不影响 `CFST_RAW_LINKS` 的保底链接（仍在链接订阅里）。
 
-**观测与验证**（`data\node_life.csv`）：
+**观测与验证**：
 
 ```powershell
-# 手动探测一次（只做 TCP，不会触发拉黑）
+# 台账：只做 TCP 探测（不会触发拉黑），但看不见"TCP 通、TLS 挂"的软封锁
 .\scripts\Check-Node-Life.ps1 -NoRegister
+
+# 真实可用性：看心跳成功率（这是唯一靠谱的判据）
+Get-Content data\mux_health.log -Tail 20
 ```
 
+- **`node_life.csv` 会骗人（2026-11-07 定案）**：实测同一时刻 `30/30 节点 TCP 全通`，但经隧道发 30 个请求只有 `5/30` 成功——校园软封锁是"TCP 照常握手、TLS 静默丢弃"，纯 TCP 探测完全看不见。所以它现在只用来判断"有没有整段 IP 被黑洞"，**不能用来评价某项优化是否有效**
+- 真实判据看 `data\mux_health.log` 的 `ok=` 比例：稳定 `30/30` 才是链路健康；持续 `[WARN]` + backoff 增长说明链路在挨打
 - 若每批 30 个能撑满 6 小时周期、只有正在使用的少量 IP 死 → 摊薄生效，剩下只是损耗
-- 若切到 `CFST-AUTO-mux` 后 `FirstDead - FirstSeen` 明显变长 → mux 减握手生效
-- 若 30 路摊薄 + mux 下仍然几分钟成批全灭 → 才是校园策略真的变了，走「升级触发条件」
+- 若开了心跳保活后 `alive=30` 长期不掉、`ok=30/30` 稳定 → 握手次数确实被摁住了
+- 若 30 路摊薄 + mux + 心跳下仍然几分钟成批全灭 → 才是校园策略真的变了，走「升级触发条件」
 - 想看某个 IP 到底撑了多久：台账里 `FirstDead - FirstSeen` 即下限（探测间隔内可能更早死亡）
 
 **已知不可行的路**（2026-10-31 全部实测排除，别再回头试）：
