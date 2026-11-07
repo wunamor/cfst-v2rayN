@@ -21,7 +21,8 @@ CFST/
 │   ├── Ping-IP.ps1     # 黑名单过滤 + TCP Ping 测速，按延迟取 Top N → data\surviving_ips.txt
 │   ├── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt）
 │   ├── Check-Node-Life.ps1  # 存活台账（纯 TCP，看不见软封锁）
-│   └── Keep-Mux-Alive.ps1   # mux 心跳保活：把 30 条会话一直吊住，每个 IP 只握 1 次手
+│   ├── Keep-Mux-Alive.ps1   # mux 心跳保活：把 30 条会话一直吊住，每个 IP 只握 1 次手
+│   └── Set-OpencodeProxy.ps1 # 开关 opencode 走隧道（用户级 HTTPS_PROXY/NO_PROXY）
 ├── data/               # 运行产物（不入库）
 └── temp/               # 临时文件（不入库）
 ```
@@ -52,6 +53,7 @@ Copy-Item .env.example .env
 | `CFST_TOXIC_PREFIXES` | 毒瘤网段黑名单：逗号分隔 IP 前缀数组，**Ping 阶段**过滤（改完即时对缓存生效，无需重新拉取） | `162.159,162.158,108.162,172.66` |
 | `CFST_SKIP_CLEAN` | `1` 跳过毒瘤网段过滤（试水用；TCP Ping 无法识别 WARP 死段，慎用） | `0` |
 | `CFST_RAW_LINKS` | 手动维护的节点原始链接（`vmess://`、`vless://` 等，`;` 分隔多条），原样合入订阅；协议头校验，内容透传 | `vless://...` |
+| `CFST_LOCAL_HTTP_PORT` | mux 配置里额外的 **HTTP 代理入口**端口（0=关闭）。给只认 HTTP 代理、不认 SOCKS 的程序用，例如 opencode | `10809` |
 | `CFST_KEEPALIVE` | `1` 启用 mux 心跳保活（默认），`0` 关闭 | `1` |
 | `CFST_KEEPALIVE_INTERVAL` | 轮间空档（秒）= 一轮跑完后再等多久。一轮实测 1.5~5 秒，所以这里不是周期；**必须小于 mux 会话空闲窗口（实测约 9 秒）** | `3` |
 | `CFST_KEEPALIVE_CONCURRENCY` | 每轮并发请求数 = 要保活的 mux 会话数，**必须等于节点数**（少了热点集合会随轮次漂移，等于没保活） | `30` |
@@ -316,6 +318,27 @@ Get-Content data\mux_health.log -Tail 20
 - 若 `newconn` 持续为 0 但网页还是打不开 → 封锁判据不止握手次数，心跳这条路的收益就到头了
 - 若 30 路摊薄 + mux + 心跳下仍然几分钟成批全灭 → 才是校园策略真的变了，走「升级触发条件」
 - 想看某个 IP 到底撑了多久：台账里 `FirstDead - FirstSeen` 即下限（探测间隔内可能更早死亡）
+
+**让 opencode 在校园网里可用（同一个根因）**：校园网拦 `api.opencode.ai` / `models.opencode.ai` 的理由和拦 CF 优选 IP 完全一样——它们解析到 `172.66.173.149`、`172.67.x`，正是毒瘤段名单里那些地址。症状是 opencode 每 5 分钟报一次 `Failed to fetch models.dev`（10 秒超时）、模型全挂。解法是让它复用本项目的隧道：
+
+```powershell
+# 1) Gen-Sub 生成的 mux 配置自带一个 HTTP 入口（CFST_LOCAL_HTTP_PORT，默认 10809）
+#    改过端口要重跑 Main.ps1（或 Gen-Sub.ps1）并在 v2rayN 里更新一次订阅
+# 2) 打开开关（写用户级 HTTPS_PROXY / NO_PROXY）
+.\scripts\Set-OpencodeProxy.ps1 -Action On
+
+# 3) 看状态 + 实探测（会提示常驻后台服务的启动时间）
+.\scripts\Set-OpencodeProxy.ps1 -Action Status -Probe
+
+# 想还原
+.\scripts\Set-OpencodeProxy.ps1 -Action Off
+```
+
+- **为什么必须是 HTTP 入口、不能直接用 SOCKS**：opencode 是 Bun 编译的原生二进制，它的 `fetch` 认 `HTTPS_PROXY`，但遇到 SOCKS 直接抛 `UnsupportedProxyProtocol`（实测）。所以 `ALL_PROXY=socks5://...` 这种写法只会把事情搞坏。
+- **`NO_PROXY` 一定要设**：opencode 的客户端要访问它自己起的 localhost API，被代理掉之后症状是「模型列表 0 条」，看着像代理把程序搞坏了，其实是内部调用被劫持（踩过）。脚本已带上 `127.0.0.1,localhost,::1` 与内网段。
+- **改完要重开终端 + 重启 opencode 的常驻后台服务**：真正发请求的是 `opencode serve --service`，它的进程环境在启动那一刻就定格；只重开 CLI 不重开服务，症状照旧（`opencode run` 会卡死几分钟）。
+- **实测**：`api.opencode.ai` 经该入口 `404/1.4s`（= 到达，只是路径不存在）、`models.opencode.ai/api.json` `200`、`bilibili` 仍 `0.16s` 直连（分流照常生效），并真实跑通一次免费模型：`opencode run --standalone -m opencode/deepseek-v4.1-flash-free` → 10.1 秒返回「通了」。
+- **副作用要知情**：这是**用户级**环境变量，会影响所有认代理的程序（curl / npm / python 等）。它们本来也要靠这条隧道出网，所以正常；但若 v2rayN 内核没跑，这些程序会一起失败——此时先 `-Action Off`。
 
 **已知不可行的路**（2026-10-31 全部实测排除，别再回头试）：
 

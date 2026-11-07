@@ -171,10 +171,20 @@ while ($true) {
   $waitLogged = $false
 
   $round++
-  # 换血后节点集合变了，旧指纹作废（新一轮必然出现 30 个新指纹，属正常）
+  # 换血后节点集合变了，旧指纹才作废。
+  # 早先是无条件清空，结果把同一批仍然活着的连接重新计成"新建"，
+  # 制造出 round=190 newconn=30 这种假重连（2026-11-07 实测），而 newconn 正是主判据。
   if (($round % 30) -eq 1) {
-    $nodeIps = Get-NodeIps
-    if ($round -gt 1) { $tuples = @{} }
+    $fresh = Get-NodeIps
+    $changed = ($fresh.Count -ne $nodeIps.Count)
+    if (-not $changed) {
+      foreach ($ip in $fresh) { if ($nodeIps -notcontains $ip) { $changed = $true; break } }
+    }
+    if ($changed -and $fresh.Count -gt 0) {
+      $nodeIps = $fresh
+      $tuples = @{}
+      Write-Health "[ROTATE] 节点集合已变化（换血），指纹表重建"
+    }
   }
 
   $sw = [System.Diagnostics.Stopwatch]::StartNew()

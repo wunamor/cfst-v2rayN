@@ -133,6 +133,19 @@ $localSocksPort = 10808
 if ([int]::TryParse($env:CFST_LOCAL_SOCKS_PORT, [ref]$localSocksPort)) { } else { $localSocksPort = 10808 }
 if ($localSocksPort -le 0) { $localSocksPort = 10808 }
 
+# ---- 额外一个 HTTP 代理入口（给只认 HTTP 代理、不认 SOCKS 的程序用）----
+# 2026-11-07 实测：opencode 是 Bun 编译的原生二进制，fetch 认 HTTPS_PROXY/NO_PROXY，
+# 但 SOCKS 直接报 UnsupportedProxyProtocol —— 想让它走隧道只能给 HTTP 代理口。
+# 走法：opencode -> 127.0.0.1:10809(http) -> 下面同一套分流规则 -> 均衡器/直连。
+# 实测该入口下 api.opencode.ai 404/1.3s（= 到达）、bilibili 直连 0.14s（分流照常生效）。
+# CFST_LOCAL_HTTP_PORT=0 关闭这个入口。
+$localHttpPort = 10809
+if ([int]::TryParse($env:CFST_LOCAL_HTTP_PORT, [ref]$localHttpPort)) { } else { $localHttpPort = 10809 }
+if ($localHttpPort -eq $localSocksPort -and $localHttpPort -gt 0) {
+  Write-Host "[WARN] CFST_LOCAL_HTTP_PORT 与 socks 端口相同（$localSocksPort），HTTP 入口自动改为 $($localSocksPort + 1)"
+  $localHttpPort = $localSocksPort + 1
+}
+
 # ---- mux 配置的分流规则（复用 v2rayN 的路由预设）----
 # 2026-11-01 实测：v2rayN 对 ConfigType=Custom 的整包配置**不会注入任何路由**
 # （binConfigs\config.json 里只有我们写的那条兜底规则），所以在 GUI 里改"路由规则"
@@ -280,17 +293,29 @@ if ($muxSubOn -and $ips.Count -ge 1) {
   $muxOutbounds += [ordered]@{ tag = 'direct'; protocol = 'freedom' }
   $muxOutbounds += [ordered]@{ tag = 'block'; protocol = 'blackhole' }
 
+  $muxInbounds = @([ordered]@{
+    tag      = 'socks-in'
+    listen   = '127.0.0.1'
+    port     = $localSocksPort
+    protocol = 'socks'
+    settings = [ordered]@{ auth = 'noauth'; udp = $true }
+    sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
+  })
+  if ($localHttpPort -gt 0) {
+    $muxInbounds += [ordered]@{
+      tag      = 'http-in'
+      listen   = '127.0.0.1'
+      port     = $localHttpPort
+      protocol = 'http'
+      settings = [ordered]@{ timeout = 360 }
+      sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
+    }
+  }
+
   $muxProfile = [ordered]@{
     remarks  = 'CFST-AUTO-mux'
     log      = [ordered]@{ loglevel = 'warning' }
-    inbounds = @([ordered]@{
-      tag      = 'socks-in'
-      listen   = '127.0.0.1'
-      port     = $localSocksPort
-      protocol = 'socks'
-      settings = [ordered]@{ auth = 'noauth'; udp = $true }
-      sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
-    })
+    inbounds = $muxInbounds
     outbounds = $muxOutbounds
     routing   = [ordered]@{
       # IPIfNonMatch：让 geoip:cn / 预设里的 IP 规则对"域名目标"也生效（先解析再匹配 IP 段）
@@ -316,7 +341,8 @@ if ($muxSubOn -and $ips.Count -ge 1) {
   }
   $muxPath = Join-Path -Path $ProjectRoot -ChildPath $MuxSubOut
   [System.IO.File]::WriteAllText($muxPath, $muxText, $utf8NoBom)
-  Write-Host "[OK] 整包 mux 订阅：$($ips.Count) 个 outbound (mux 并发 $muxConcurrency, 本地 socks $localSocksPort, roundRobin, 分流 $routeSource) -> $muxPath"
+  $httpDesc = if ($localHttpPort -gt 0) { "http $localHttpPort" } else { 'http 关闭' }
+  Write-Host "[OK] 整包 mux 订阅：$($ips.Count) 个 outbound (mux 并发 $muxConcurrency, 本地 socks $localSocksPort / $httpDesc, roundRobin, 分流 $routeSource) -> $muxPath"
 }
 
 Write-Host "[OK] 订阅生成完成：vmess 优选 $($vmessList.Count) 个 (上限 $TopN) + 手动链接 $($rawList.Count) 个 + 策略组 $($groupList.Count) 个，写入 $OutPath"
