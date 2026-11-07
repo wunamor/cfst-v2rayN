@@ -1,29 +1,43 @@
 ﻿param(
-  [int]$Interval = 0,        # 心跳间隔（秒），0 = 读 CFST_KEEPALIVE_INTERVAL（默认 6）
+  [int]$Interval = 0,        # 每轮结束后再等 N 秒（秒），0 = 读 CFST_KEEPALIVE_INTERVAL（默认 3）
   [int]$Concurrency = 0,     # 每轮并发请求数 = 要保活的 mux 会话数，0 = 读 CFST_KEEPALIVE_CONCURRENCY（默认 30）
   [int]$SocksPort = 0,       # 0 = 读 CFST_LOCAL_SOCKS_PORT（默认 10808）
-  [string]$TargetHost = '',  # 0 = 读 CFST_KEEPALIVE_TARGET（默认 cp.cloudflare.com）
+  [int]$MaxTime = 0,         # 单个请求的超时（秒），0 = 读 CFST_KEEPALIVE_MAXTIME（默认 25）
+  [string]$TargetHost = '',  # 心跳目标域名，0 = 读 CFST_KEEPALIVE_TARGET（默认 cp.cloudflare.com）
   [string]$TargetPath = '/generate_204',
   [int]$LogEveryRounds = 10,
   [switch]$Once              # 只跑一轮就退出（调试用）
 )
 
 # ============================================================================
-# 心跳保活：把 30 条 mux 会话一直吊着，让每个 CF IP 一辈子只握 1 次手
+# 心跳保活：把 30 条 mux 会话一直吊住，让每个 CF IP 一辈子只握 1 次手
 # ============================================================================
-# 依据（2026-11-07 实测）：
-#   - mux 会话空闲约 9 秒就被回收（+9s 时 29 条掉到 9 条，+24s 只剩 1 条）
-#   - 每 6 秒发一轮 30 个请求后，会话数稳定在 30~31，且 110 秒内节点集合 100% 重合
-#     （= 同一批节点在复用，没有产生新的 TLS 握手）
-# 校园网按"每个目的 IP 的 TLS 握手次数"记账，握手次数不增长就不会被封。
+# 校园网按"每个目的 IP 的 TLS 握手次数"记账（阈值约 6~15 次/短窗口）。mux 能把多条流
+# 压进一条 TLS 连接，但会话空闲约 9 秒就被回收，每次重连 = 1 次握手。本脚本持续把会话
+# 吊住。**校园网实测（2026-11-07, ZJPU-WLAN）**：连续 27 轮 / 3.5 分钟全程 ok=30/30、
+# alive=30，newconn 只在冷启动那一轮是 30、之后 26 轮全为 0 —— 即 30 条 TCP 连接
+#（判据是连接四元组 节点IP|本端端口）从头到尾没换过，一次额外握手都没产生。
 #
-# 目标域名必须"走均衡器"：本项目自己的源站域名命中路由里的直连规则（XShell），
-# 直连不经过隧道 = 等于没心跳（踩过：发 30 个请求，到节点的连接数 0）。
-# 这里默认打 Cloudflare 的 204 探测端点，走 catch-all 均衡器，流量极小。
+# 四个踩过的坑（不要再犯）：
+# 1) 判据别用"两轮命中的节点集合是否重合"。roundRobin 是确定性的，会话被重建也照样落回
+#    同一个 IP，重合率永远 100% —— 那是假信号。必须看**本端端口**（新端口 = 新连接 = 1 次握手）。
+# 2) 目标必须走均衡器（catch-all）。**不能用自己的源站域名**：它命中路由里的直连规则
+#    （XShell），直连不经过隧道 = 等于没心跳。曾试图用 curl 的 --connect-to 把目标地址
+#    换成 CF IP 来绕过直连规则，实测无效——判据：--connect-to 换成不可路由的 192.0.2.1
+#    仍然 2.29s 回 400，说明 curl 交给 SOCKS5 代理的目标仍是**域名**，不是 IP。
+# 3) `-o NUL` 在多 URL 时只对**紧跟它的第一个** URL 生效，其余会把响应体吐进 stdout 和
+#    状态码拼成一行（`handshake error: bad "Upgrade" header400`），导致按行匹配状态码时把
+#    29/30 成功误判成 1/30 并错误退避。必须每个 URL 前面各配一对 `-o NUL`。
+# 4) 走隧道的 30 路并发冷启动要 15 秒左右才跑得完（会话都建好后一轮 1.5~5 秒），所以
+#    --max-time 必须给到 25 秒；给 10 秒会把好轮判成坏轮。节奏也不是"每 6 秒一轮"，
+#    而是"背靠背跑完一轮 + 轮间睡几秒"。
 #
-# 为什么每轮要 30 个并发：balancer 是 roundRobin，一个连接换一个 outbound，
-# 30 个并发才会命中 30 个节点、各建立/复用自己的 mux 会话。
-# 用 Connection: close 是为了防止 curl 复用连接导致只发出几个请求。
+# 为什么每轮要 30 个并发：balancer 是 roundRobin，一个连接换一个 outbound，只有并发数
+# 等于 outbound 数才会一轮命中全部 30 个节点、各续一条会话（并发数小于节点数时，热点
+# 集合会随轮次漂移，每轮都在新建会话，等于没保活）。
+# 反过来：**绝不能发 Connection: close**——流一关，mux 会话就留不住，每轮都得重新握手
+#（实测发 close 时 newconn≈ok、ok 只有 9~17/30，越保活越糟）。轮间只睡几秒（< 9 秒空闲
+# 窗口），让 30 条会话始终有活跃的流。
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
@@ -55,16 +69,19 @@ function Get-IntEnv([string]$Name, [int]$Default) {
   return $Default
 }
 
-if ($Interval -le 0) { $Interval = Get-IntEnv 'CFST_KEEPALIVE_INTERVAL' 6 }
+if ($Interval -le 0) { $Interval = Get-IntEnv 'CFST_KEEPALIVE_INTERVAL' 3 }
 if ($Concurrency -le 0) { $Concurrency = Get-IntEnv 'CFST_KEEPALIVE_CONCURRENCY' 30 }
 if ($SocksPort -le 0) { $SocksPort = Get-IntEnv 'CFST_LOCAL_SOCKS_PORT' 10808 }
+if ($MaxTime -le 0) { $MaxTime = Get-IntEnv 'CFST_KEEPALIVE_MAXTIME' 25 }
 if (-not $TargetHost) {
   $TargetHost = $env:CFST_KEEPALIVE_TARGET
   if (-not $TargetHost) { $TargetHost = 'cp.cloudflare.com' }
 }
-if ($Interval -lt 3) { $Interval = 3 }
+if ($Concurrency -lt 1) { $Concurrency = 1 }
+if ($MaxTime -lt 15) { $MaxTime = 15 }
+if ($Interval -lt 1) { $Interval = 1 }
 if ($Interval -gt 8) {
-  Write-Host "[WARN] 心跳间隔 ${Interval}s 超过 mux 会话空闲存活窗口（实测约 9 秒），会话会反复重建，等于没保活"
+  Write-Host "[WARN] 轮间隔 ${Interval}s 已超过 mux 会话空闲存活窗口（实测约 9 秒），会话会反复重建，等于没保活"
 }
 
 $curl = (Get-Command curl.exe -ErrorAction SilentlyContinue).Source
@@ -74,6 +91,7 @@ if (-not $curl) {
 }
 
 $logFile = Join-Path $ProjectRoot 'data\mux_health.log'
+$codeFile = Join-Path ([System.IO.Path]::GetTempPath()) ('cfst_keepalive_codes_' + $PID + '.txt')
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
 function Write-Health([string]$Message) {
@@ -90,6 +108,7 @@ function Invoke-LogRotation {
   } catch { }
 }
 
+# 节点 IP 列表：用项目自己的产物（与本轮订阅一致），只用来数会话、不做任何写操作
 function Get-NodeIps {
   $f = Join-Path $ProjectRoot 'data\surviving_ips.txt'
   if (-not (Test-Path $f)) { return @() }
@@ -106,24 +125,38 @@ function Get-AliveSessions([string[]]$NodeIps) {
     Where-Object { $NodeIps -contains $_.RemoteAddress }).Count
 }
 
-$urls = @()
-for ($i = 1; $i -le $Concurrency; $i++) { $urls += "http://$TargetHost$TargetPath?k=$i" }
+# 每轮 10 位以内、每个 IP 一条连接即可，不关心内容；带轮号避免命中任何中间缓存
+function Get-RoundArgs([int]$RoundNo) {
+  $a = @(
+    '-s', '--max-time', "$MaxTime",
+    '--parallel', '--parallel-max', "$Concurrency",
+    # 故意**不发** Connection: close。实测（2026-11-07 校园网）：发 close 时流一结束
+    # mux 会话就留不住，每轮 newconn 几乎等于 ok（= 每轮重新握手 30 次，越保活越糟）；
+    # 不发 close 让 30 条流在整轮里保持打开，连接四元组能连续 75 秒不变、重连数为 0。
+    # 另注：curl --parallel 一上来就会为 30 个 URL 各开一条连接，所以"复用连接导致
+    # 只发出几个请求"的担心不成立——真正需要小心的是反向：close 把会话一起关掉。
+    '-x', "socks5h://127.0.0.1:$SocksPort",
+    '-w', "%{http_code}\n"
+  )
+  for ($i = 1; $i -le $Concurrency; $i++) {
+    # -o 只对它后面紧跟的那个 URL 生效，必须逐个配对，否则响应体会污染 -w 输出
+    $a += @('-o', 'NUL', "http://$TargetHost$TargetPath`?ka=${RoundNo}_$i")
+  }
+  return $a
+}
 
-$curlBaseArgs = @(
-  '--parallel', '--parallel-max', "$Concurrency",
-  '-H', 'Connection: close',
-  '-x', "socks5h://127.0.0.1:$SocksPort",
-  '-w', "%{http_code}\n"
-)
-
-Write-Host "[RUN] 心跳保活启动：每 ${Interval}s 发 $Concurrency 个请求 -> http://$TargetHost$TargetPath（socks 127.0.0.1:$SocksPort）"
-Write-Health "[START] interval=${Interval}s concurrency=$Concurrency target=$TargetHost$TargetPath"
+Write-Host "[RUN] 心跳保活启动：$Concurrency 路并发背靠背，轮间睡 ${Interval}s，单请求超时 ${MaxTime}s -> http://$TargetHost$TargetPath（socks 127.0.0.1:$SocksPort）"
+Write-Health "[START] interval=${Interval}s concurrency=$Concurrency maxtime=${MaxTime}s target=$TargetHost$TargetPath"
 
 $nodeIps = Get-NodeIps
 $round = 0
 $badStreak = 0
 $backoff = 1
 $waitLogged = $false
+# 连接指纹表：RemoteAddress|LocalPort。出现新指纹 = xray 新建了一条到节点的 TCP 连接
+# = 一次 TLS 握手。这是本项目真正要压到 0 的量，直接写进健康日志。
+$tuples = @{}
+$winNewConn = 0
 
 while ($true) {
   if (-not (Test-SocksReady)) {
@@ -138,28 +171,40 @@ while ($true) {
   $waitLogged = $false
 
   $round++
-  if (($round % 30) -eq 1) { $nodeIps = Get-NodeIps }
+  # 换血后节点集合变了，旧指纹作废（新一轮必然出现 30 个新指纹，属正常）
+  if (($round % 30) -eq 1) {
+    $nodeIps = Get-NodeIps
+    if ($round -gt 1) { $tuples = @{} }
+  }
 
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $codes = @()
-  try {
-    # 冷启动（头两轮）或链路异常时给足时间：30 条 mux 会话要逐个握手，5 秒建不完
-    $maxTime = if ($round -le 2 -or $badStreak -ge 2) { 20 } else { 6 }
-    $curlArgs = @('-s', '-o', 'NUL', '--max-time', "$maxTime") + $curlBaseArgs + $urls
-    $codes = @(& $curl $curlArgs 2>$null)
-  } catch {
-    $codes = @()
+  $proc = Start-Process -FilePath $curl -ArgumentList (Get-RoundArgs $round) `
+    -WindowStyle Hidden -PassThru -RedirectStandardOutput $codeFile
+  # 轮内持续采样连接指纹：既能数出实时会话数，也能发现"会话被重建"
+  while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt ($MaxTime + 10)) {
+    foreach ($cn in @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
+        Where-Object { $nodeIps -contains $_.RemoteAddress })) {
+      $key = $cn.RemoteAddress + '|' + $cn.LocalPort
+      if (-not $tuples.ContainsKey($key)) {
+        $tuples[$key] = $true
+        $winNewConn++
+      }
+    }
+    Start-Sleep -Milliseconds 400
   }
+  try { $proc.WaitForExit(5000) | Out-Null } catch { }
   $sw.Stop()
 
-  $ok = @($codes | Where-Object { $_ -eq '204' -or $_ -eq '200' }).Count
-  $total = @($codes | Where-Object { $_.Trim() }).Count
+  $codes = @(Get-Content $codeFile -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  $ok = @($codes | Where-Object { $_ -match '^(200|204|206)$' }).Count
+  $total = $codes.Count
+  if ($total -eq 0) { $total = $Concurrency }
   $alive = Get-AliveSessions $nodeIps
 
   $healthy = ($ok -ge [Math]::Max(1, [int]($Concurrency * 0.8)))
   if ($healthy) {
     if ($badStreak -ge 3) {
-      $recMsg = "round=$round ok=$ok/$total alive=$alive 链路恢复"
+      $recMsg = "round=$round ok=$ok/$total alive=$alive newconn=$winNewConn 链路恢复"
       Write-Host "[OK] $recMsg"
       Write-Health "[OK] $recMsg"
     }
@@ -167,28 +212,30 @@ while ($true) {
     $backoff = 1
   } else {
     $badStreak++
-    # 自适应退避：链路已经不行时继续按 6 秒高频猛打只会把它彻底打死
-    # （2026-11-07 实测：30 路 × 6 秒跑约 5 分钟后，整条链路连同 google 一起超时）
+    # 自适应退避：链路已经不行时继续高频猛打只会把它彻底打死
+    # （2026-11-07 实测：热点上 30 路 × 6 秒猛打约 5 分钟后，整条链路连同 google 一起超时）
     $backoff = [Math]::Min(8, [Math]::Max(1, [int]([Math]::Pow(2, [Math]::Max(0, $badStreak - 1)))))
   }
 
-  $shouldLog = ($round % $LogEveryRounds -eq 0) -or ($badStreak -eq 3)
+  $shouldLog = ($round % $LogEveryRounds -eq 0) -or ($badStreak -eq 3) -or ($badStreak -eq 1 -and $round -le 2)
   if ($shouldLog) {
-    $msg = "round=$round ok=$ok/$total alive=$alive backoff=$backoff elapsed_ms=$([int]$sw.Elapsed.TotalMilliseconds)"
+    $msg = "round=$round ok=$ok/$total alive=$alive newconn=$winNewConn backoff=$backoff elapsed_ms=$([int]$sw.Elapsed.TotalMilliseconds)"
     $tag = if ($healthy) { '[OK]' } else { '[WARN]' }
     if (-not $healthy) { Write-Host "$tag $msg" }
     Write-Health "$tag $msg"
     Invoke-LogRotation
+    $winNewConn = 0
   }
 
   if ($Once) { break }
 
-  $sleepMs = [int](($Interval * $backoff * 1000) - $sw.Elapsed.TotalMilliseconds)
+  # 一轮实测要 15 秒左右，所以间隔是"轮结束后再睡"，而不是固定周期
+  $sleepMs = [int](($Interval * $backoff * 1000))
   if ($sleepMs -lt 200) { $sleepMs = 200 }
   Start-Sleep -Milliseconds $sleepMs
 }
 
 if ($Once) {
-  Write-Host "[DONE] 单轮完成：ok=$ok/$total alive=$alive"
+  Write-Host "[DONE] 单轮完成：ok=$ok/$total alive=$alive newconn=$winNewConn 耗时=$([math]::Round($sw.Elapsed.TotalSeconds,1))s"
   exit 0
 }

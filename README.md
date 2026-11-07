@@ -53,9 +53,10 @@ Copy-Item .env.example .env
 | `CFST_SKIP_CLEAN` | `1` 跳过毒瘤网段过滤（试水用；TCP Ping 无法识别 WARP 死段，慎用） | `0` |
 | `CFST_RAW_LINKS` | 手动维护的节点原始链接（`vmess://`、`vless://` 等，`;` 分隔多条），原样合入订阅；协议头校验，内容透传 | `vless://...` |
 | `CFST_KEEPALIVE` | `1` 启用 mux 心跳保活（默认），`0` 关闭 | `1` |
-| `CFST_KEEPALIVE_INTERVAL` | 心跳间隔（秒），**必须小于 mux 会话空闲存活窗口（实测约 9 秒）**，建议 6 | `6` |
-| `CFST_KEEPALIVE_CONCURRENCY` | 每轮并发请求数 = 要保活的 mux 会话数，应与节点数一致 | `30` |
-| `CFST_KEEPALIVE_TARGET` | 心跳目标域名，必须走均衡器（不能是自己的源站域名） | `cp.cloudflare.com` |
+| `CFST_KEEPALIVE_INTERVAL` | 轮间空档（秒）= 一轮跑完后再等多久。一轮实测 1.5~5 秒，所以这里不是周期；**必须小于 mux 会话空闲窗口（实测约 9 秒）** | `3` |
+| `CFST_KEEPALIVE_CONCURRENCY` | 每轮并发请求数 = 要保活的 mux 会话数，**必须等于节点数**（少了热点集合会随轮次漂移，等于没保活） | `30` |
+| `CFST_KEEPALIVE_MAXTIME` | 单请求超时（秒）。冷启动一轮要 15 秒上下，给小了会把好轮判成坏轮 | `25` |
+| `CFST_KEEPALIVE_TARGET` | 心跳目标域名，必须走均衡器（catch-all），不能是自己的源站域名 | `cp.cloudflare.com` |
 
 ### 安全注意
 
@@ -81,9 +82,9 @@ powershell -ExecutionPolicy Bypass -File .\Main.ps1
 
 ### 3. 启动 mux 心跳保活
 
-双击 `Start-KeepAlive.vbs`（静默后台，无窗口）。
+双击根目录 `Start-KeepAlive.vbs` 即可（静默后台，无窗口）；也可以把它放进「启动」文件夹做到开机自启——本机已经放了一份 `Start-KeepAlive.vbs.lnk`。
 
-它每 6 秒经本地 socks 打 30 个并发请求，把 `CFST-AUTO-mux` 那 30 条 mux 会话一直吊住——这样每个 CF IP 在整个周期里只握 1 次手。只在你使用 `CFST-AUTO-mux` 整包订阅时才有意义（用 `CFST-LB` 链接订阅时开着也无害，只是白耗流量）。健康数据写 `data\mux_health.log`。
+它背靠背经本地 socks 打 30 个并发请求（一轮 1.5~5 秒，跑完睡 3 秒再来），把 `CFST-AUTO-mux` 那 30 条 mux 会话一直吊住——这样每个 CF IP 在整个周期里只握 1 次手。只在你使用 `CFST-AUTO-mux` 整包订阅时才有意义（用 `CFST-LB` 链接订阅时开着也无害，只是白耗流量）。健康数据写 `data\mux_health.log`，其中 **`newconn` 就是 TLS 握手次数**，稳态必须是 0（详见「校园网 DPI 对抗」）。
 
 ### 4. v2rayN 订阅
 
@@ -257,18 +258,28 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 - 换句话说：mux 能把"一个页面几十条连接"压成"每个节点 1 次握手"，但**压不掉"两次点击之间的空档"**——点一下、看几秒、再点，中间那段空闲就足以让会话全部死掉，下一轮页面又是 30 次握手。
 - 所以 **mux 必须配心跳保活才有意义**，见下节。
 
-**心跳保活（`scripts\Keep-Mux-Alive.ps1` + `Start-KeepAlive.vbs`，2026-11-07 新增）**：
+**心跳保活（`scripts\Keep-Mux-Alive.ps1` + `Start-KeepAlive.vbs`，2026-11-07 校园网实测成立）**：
 
 思路是把 30 条 mux 会话**一直吊住**，让每个 CF IP 在整个 6 小时周期里只握 1 次手。
 
-- 每 `CFST_KEEPALIVE_INTERVAL`（默认 6 秒，**必须 < 9 秒**）用 `curl.exe --parallel --parallel-max 30 -H "Connection: close"` 经 `socks5h://127.0.0.1:<CFST_LOCAL_SOCKS_PORT>` 打 30 个并发请求，靠 roundRobin 各命中一个 outbound、各续一条会话
-- `Connection: close` 不能省：否则 curl 复用连接，30 个 URL 只发出几个请求，剩下的 outbound 照样饿死
-- **实测效果**：30 路并发 → 峰值 30 条连接 / 28 个不同节点；每 6 秒一轮连跑 110 秒，节点集合 **100% 重合**（同一批节点在复用，没有产生新握手）
-- **目标域名必须走均衡器**：默认 `http://cp.cloudflare.com/generate_204`（`CFST_KEEPALIVE_TARGET` 可改）。**绝不能用自己的源站域名**——它命中路由里的直连规则（XShell），直连不经过隧道，等于没心跳（踩过：发 30 个请求，到节点的连接数 0）
-- **自适应退避**：连续成功率低于 80% 时按 2/4/8 倍拉长间隔。实测 30 路 × 6 秒猛打约 5 分钟后整条链路连 google 一起超时，退避是保命的
-- **健康日志** `data\mux_health.log`（每 10 轮一行，>2MB 自动轮转）——这是现在**唯一能反映"隧道到底能不能用"的判据**（`node_life.csv` 只测 TCP，看不见软封锁）
-- 启动：双击 `Start-KeepAlive.vbs`（静默，无窗口）；`CFST_KEEPALIVE=0` 关闭
-- 代价：30 个极小请求 / 6 秒 ≈ 5 req/s、约 150 MB/天，走源站出口。若嫌重，把 `CFST_KEEPALIVE_CONCURRENCY` 调小（代价是只保住部分节点）
+- **背靠背**用 `curl.exe --parallel --parallel-max 30` 经 `socks5h://127.0.0.1:<CFST_LOCAL_SOCKS_PORT>` 打 30 个并发请求，靠 roundRobin 一轮命中全部 30 个 outbound；一轮耗时 1.5~5 秒（冷启动约 15 秒），跑完睡 `CFST_KEEPALIVE_INTERVAL`（默认 3 秒，**必须 < 9 秒**的空闲窗口）再来下一轮
+- **`newconn` = TLS 握手次数**（脚本按连接四元组 `节点IP|本端端口` 建指纹表统计，出现新指纹就是新建了一条 TCP 连接）。这是本项目真正要压到 0 的量
+- **实测结果（校园网 ZJPU-WLAN）**：连续 27 轮 / 3.5 分钟全程 `ok=30/30`、`alive=30`，`newconn` 只在冷启动那一轮是 30，**之后 26 轮全是 0** —— 同一批 TCP 连接从头活到尾，一次握手都没多花
+- **判据教训**：先前拿"两轮节点集合 100% 重合"当证据是**错的**。roundRobin 是确定性的轮转，就算会话被重建，也照样落回同一个 IP，重合率永远是 100%。必须看本端端口变没变
+
+踩过的三个坑（都写进脚本注释了，别回退）：
+
+1. **绝不能发 `Connection: close`**。早先记的"不发 close 则 curl 复用连接、只发出几个请求"完全反了：发 close 时流一结束 mux 会话就留不住，每轮都得重握手（实测退化成 `ok=9~17/30`、轮轮撞超时，**越保活越糟**）。不发 close 时 `--parallel` 一上来就为 30 个 URL 各开一条连接、整轮保持活跃，会话才留得住
+2. **没有"打自己源站本地 400 来省出口带宽"的捷径**。目标是源站域名时命中路由里的直连规则（XShell），直连不进隧道 = 等于没心跳。试过用 `--connect-to` 把目标地址换成 CF IP 绕过——**无效**：把目标换成根本不可路由的 `192.0.2.1` 仍然 2.29 秒秒回 400，说明 curl 交给 SOCKS5 代理的目标仍是**域名**。所以目标必须走 catch-all 均衡器，默认 `cp.cloudflare.com/generate_204`（`CFST_KEEPALIVE_TARGET` 可改）。之前那套 "origin 模式" 数据（"29/30 成功""源站出口并发上限只有 2"）全是直连源站的假数据，已作废
+3. **curl 参数写法**：`-o NUL` 只对**紧跟它的第一个** URL 生效，多 URL 时必须逐个配对，否则响应体吐进 stdout 和状态码拼成一行（`handshake error: ...400`），按行匹配状态码就会把 29/30 成功误判成 1/30 并错误退避——今天"心跳跑不起来"的元凶就是这个，不是被拦
+
+另外 `Start-Process -ArgumentList` 在 PowerShell 5.1 下不会给含空格的元素加引号，`-H 'Connection: close'` 会被拆成 `-H Connection:` 加一个位置参数 `close`，curl 把 `close` 当成第 4 个 URL（表现为多出一行 `000`）。
+
+- **自适应退避**：连续成功率低于 80% 时按 2/4/8 倍拉长轮间空档。实测热点上 30 路 × 6 秒猛打约 5 分钟后整条链路连 google 一起超时，退避是保命的
+- **隧道容量**：校园网实测 30 路并发走隧道 `30/30` 成功、峰值 30 条会话命中 30 个不同节点——源站扛得住，之前"并发上限只有 2"是热点退化期 + origin 模式假数据的叠加误判
+- **健康日志** `data\mux_health.log`（`round/ok/alive/newconn/backoff/elapsed_ms`，每 10 轮一行，>2MB 自动轮转）——这是现在**唯一能反映"隧道到底能不能用"的判据**（`node_life.csv` 只测 TCP，看不见软封锁）
+- **启动**：已挂进用户启动目录（`Start-KeepAlive.vbs.lnk`，与 `Start-Server.vbs.lnk` 同套路：`wscript.exe` + VBS，静默无窗口）。也可双击根目录 `Start-KeepAlive.vbs`；`CFST_KEEPALIVE=0` 关闭
+- 代价：约 5 req/s 的 204 探测流量走源站出口（百 MB/天量级）。嫌重可以调大 `CFST_KEEPALIVE_INTERVAL`，但一旦超过 9 秒会话就会开始重连，收益归零
 
 **v2rayN 端两种接法（互不影响，可随时切）**：
 
@@ -295,14 +306,14 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 # 台账：只做 TCP 探测（不会触发拉黑），但看不见"TCP 通、TLS 挂"的软封锁
 .\scripts\Check-Node-Life.ps1 -NoRegister
 
-# 真实可用性：看心跳成功率（这是唯一靠谱的判据）
+# 真实可用性 + 握手次数：心跳日志，newconn 就是 TLS 握手次数
 Get-Content data\mux_health.log -Tail 20
 ```
 
 - **`node_life.csv` 会骗人（2026-11-07 定案）**：实测同一时刻 `30/30 节点 TCP 全通`，但经隧道发 30 个请求只有 `5/30` 成功——校园软封锁是"TCP 照常握手、TLS 静默丢弃"，纯 TCP 探测完全看不见。所以它现在只用来判断"有没有整段 IP 被黑洞"，**不能用来评价某项优化是否有效**
-- 真实判据看 `data\mux_health.log` 的 `ok=` 比例：稳定 `30/30` 才是链路健康；持续 `[WARN]` + backoff 增长说明链路在挨打
+- **`mux_health.log` 的 `newconn` 才是主判据**（= 这一段时间里新建了几条到节点的 TCP 连接 = 几次 TLS 握手）：稳态必须是 0，只有换血后允许冒出一批（约 30）；同时 `ok` 应长期 `30/30`、`backoff` 恒为 1
 - 若每批 30 个能撑满 6 小时周期、只有正在使用的少量 IP 死 → 摊薄生效，剩下只是损耗
-- 若开了心跳保活后 `alive=30` 长期不掉、`ok=30/30` 稳定 → 握手次数确实被摁住了
+- 若 `newconn` 持续为 0 但网页还是打不开 → 封锁判据不止握手次数，心跳这条路的收益就到头了
 - 若 30 路摊薄 + mux + 心跳下仍然几分钟成批全灭 → 才是校园策略真的变了，走「升级触发条件」
 - 想看某个 IP 到底撑了多久：台账里 `FirstDead - FirstSeen` 即下限（探测间隔内可能更早死亡）
 
@@ -313,6 +324,8 @@ Get-Content data\mux_health.log -Tail 20
 | ECH 隐藏 SNI | 校园看到 ECH 扩展就丢包，20 次只过 5~6 次，**比明文更差** |
 | 换 zone / 换子域名 / `*.workers.dev` | 封锁是 IP 级、对所有 SNI 一视同仁；`pages.dev`、`www.cloudflare.com` 挨够握手次数后一样死；`workers.dev` 在这条线路上直接握不上手 |
 | CF 备用端口（8443/2053/2083/2096） | 全部超时，校园只放 443 |
+| 心跳直接打自己的源站域名（省出口带宽） | 源站域名命中路由里的**直连**规则，请求根本不进隧道，等于没心跳。想用 `--connect-to` 把目标换成 CF IP 绕过也无效：换成不可路由的 `192.0.2.1` 仍秒回 400，说明 curl 交给 SOCKS5 代理的目标仍是域名（2026-11-07 实测） |
+| 用"两轮节点集合 100% 重合"论证没有重连 | 假信号。roundRobin 是确定性的，会话被重建也照样落回同一个 IP，重合率永远 100%。判据必须是连接四元组里的**本端端口**（`mux_health.log` 的 `newconn`） |
 | 公共 DoH（1.1.1.1 / 8.8.8.8:443） | 校园内不通（只有 `dns.alidns.com` 可用），任何依赖 DoH 的方案都不可行 |
 | Reality 保底 | `38.64.60.x` 在校园内是整 IP 黑洞（境外可达），换端口/协议都无效；拿到干净 VPS IP 前不再讨论 |
 
