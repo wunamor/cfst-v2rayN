@@ -63,7 +63,7 @@ Copy-Item .env.example .env
 | `CFST_LOCAL_HTTP_PORT` | mux 配置里额外的 **HTTP 代理入口**端口（0=关闭）。注意：实测 v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`，这个 10809 并不在监听——要 HTTP 代理口请用 10808（mixed，同端口同时说 SOCKS 和 HTTP） | `10809` |
 | `CFST_PROXY_SHIM_PORT` | `Proxy-Shim.py` 的监听端口，也就是 `HTTPS_PROXY` **永久指向**的端口。别贴着 xray 的端口段（实测它占 10808/10810/10812 且会随 inbound 数量漂移） | `10815` |
 | `CFST_TUNNEL_PORT` | shim 在 `proxy` 模式下转发到的隧道入口（v2rayN 的 mixed 口） | `10808` |
-| `CFST_OPENCODE_CAMPUS_SSID` | 校园网 SSID 名单（逗号分隔、忽略大小写）。**命中就写 `proxy`，其余写 `direct`**——判据是网络身份，不是连通性 | `ZJPU-WLAN` |
+| `CFST_OPENCODE_CAMPUS_SSID` | 校园网 SSID 名单（逗号分隔、忽略大小写）。**命中就写 `proxy`，其余写 `direct`**——判据是网络身份，不是连通性。**同时决定心跳跑不跑**：`direct` 时 `Keep-Mux-Alive` 自动暂停（热点没必要保活隧道）。用别的 SSID 上校园网时记得加进来，否则心跳会误停 | `ZJPU-WLAN` |
 | `CFST_PROXY_WATCH` | `1` 启用常驻守护（`Start-ProxyWatch.vbs`，已挂启动目录），`0` 关闭 | `1` |
 | `CFST_PROXY_WATCH_INTERVAL` | 守护轮询间隔（秒）：网络名一变就重新判断；另外每轮体检 shim 端口，挂了自动捞回 | `10` |
 | `CFST_PROXY_WATCH_RESTART` | `1` 允许在**首次把 `HTTPS_PROXY` 迁到 shim 端口**时自动 `opencode service restart`（会中断当时的会话）。之后正常切网不再需要重启，这个开关基本不会再触发 | `1` |
@@ -292,6 +292,7 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 
 - **自适应退避**：连续成功率低于 80% 时按 2/4/8 倍拉长轮间空档。实测热点上 30 路 × 6 秒猛打约 5 分钟后整条链路连 google 一起超时，退避是保命的
 - **隧道容量**：校园网实测 30 路并发走隧道 `30/30` 成功、峰值 30 条会话命中 30 个不同节点——源站扛得住，之前"并发上限只有 2"是热点退化期 + origin 模式假数据的叠加误判
+- **两个守卫：不该跑的时候就停**（2026-11-08 扩展）。守卫一：`binConfigs\config.json` 的 `remarks` 不是 `CFST-AUTO-mux`（你切到别的节点了）→ `[PAUSE]`，不白烧那个节点的流量。守卫二：`data\proxy_mode` 是 `direct`（当前网络不需要隧道，比如手机热点）→ `[PAUSE] proxy_mode=direct`，省手机流量、省换血后那 30 次握手。两个守卫都是"读不到就放行"，且每 60 秒复查、条件满足自动 `[RESUME]` 并重建指纹表。**判据与"挂哪个节点"无关**，只看隧道到底有没有在用。附带效果：热点下也跳过配置漂移重载，不会在你正常上网时重启 v2rayN；回校园后 mode 变 `proxy`，下一轮复查就恢复心跳并补上重载
 - **健康日志** `data\mux_health.log`（`round/ok/alive/newconn/backoff/elapsed_ms`，每 10 轮一行，>2MB 自动轮转）——这是现在**唯一能反映"隧道到底能不能用"的判据**（`node_life.csv` 只测 TCP，看不见软封锁）
 - **启动**：已挂进用户启动目录（`Start-KeepAlive.vbs.lnk`，与 `Start-Server.vbs.lnk` 同套路：`wscript.exe` + VBS，静默无窗口）。也可双击根目录 `Start-KeepAlive.vbs`；`CFST_KEEPALIVE=0` 关闭
 - 代价：约 5 req/s 的 204 探测流量走源站出口（百 MB/天量级）。嫌重可以调大 `CFST_KEEPALIVE_INTERVAL`，但一旦超过 9 秒会话就会开始重连，收益归零

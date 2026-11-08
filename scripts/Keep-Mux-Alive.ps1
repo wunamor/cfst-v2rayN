@@ -180,10 +180,18 @@ function Get-RoundArgs([int]$RoundNo) {
 Write-Host "[RUN] 心跳保活启动：$Concurrency 路并发背靠背，轮间睡 ${Interval}s，单请求超时 ${MaxTime}s -> http://$TargetHost$TargetPath（socks 127.0.0.1:$SocksPort）"
 Write-Health "[START] interval=${Interval}s concurrency=$Concurrency maxtime=${MaxTime}s target=$TargetHost$TargetPath"
 
-# ---- 当前 v2rayN 配置守卫（2026-11-07）----
-# 用户不总是在校园网：切到别的节点/订阅后，30 路心跳会白烧那个节点的流量，
-# 而且 alive 恒为 0（节点 IP 集合对不上），还会把 backoff 一路拉高。
-# 判据用 binConfigs\config.json 的 remarks —— 我们那份整包配置固定是 CFST-AUTO-mux。
+# ---- 双守卫：当前跑的是不是 mux + 隧道到底有没有在用（2026-11-08 扩展）----
+# 守卫一（2026-11-07）：用户不总是在校园网。切到别的节点/订阅后，30 路心跳会白烧
+# 那个节点的流量，alive 恒为 0（节点 IP 集合对不上），backoff 还会一路拉高。
+# 判据 = binConfigs\config.json 的 remarks（我们那份整包配置固定是 CFST-AUTO-mux）。
+# 守卫二（2026-11-08）：即便挂着 mux 配置，**人在手机热点上也不该心跳**。
+# 心跳的唯一意义是骗过校园网的"每 IP TLS 握手次数"计数，热点没有这种 DPI，
+# 跑起来只是约 5 req/s 的手机流量 + 换血后固定的 30 次握手。
+# 判据 = data\proxy_mode（守护进程按 SSID 维护）：proxy=该走隧道（校园）→ 心跳；
+# direct=该直连（热点等）→ 停。注意这个判据与"挂哪个节点"无关，纯粹看隧道有没有在用。
+# 顺带好处：热点下也跳过配置漂移重载，不会在你正常上网时重启 v2rayN；
+# 回校园后 mode 变 proxy，下一轮复查就自动恢复心跳并补上重载。
+$modeFile = Join-Path $ProjectRoot 'data\proxy_mode'
 $V2rayNConfigPath = $env:CFST_V2RAYN_CONFIG
 if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath)) {
   $dbPath = $env:CFST_V2RAYN_DB
@@ -202,7 +210,7 @@ $waitLogged = $false
 # = 一次 TLS 握手。这是本项目真正要压到 0 的量，直接写进健康日志。
 $tuples = @{}
 $winNewConn = 0
-$pausedForProfile = $false
+$pausedReason = ''   # '' = 在跑；'profile' = 配置不是 mux；'direct' = 隧道没在用（热点等）
 $lastReloadTry = [datetime]::MinValue
 
 function Test-MuxProfileActive {
@@ -211,6 +219,17 @@ function Test-MuxProfileActive {
     if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath) -or -not (Test-Path $V2rayNConfigPath)) { return $true }
     $raw = Get-Content $V2rayNConfigPath -Raw -ErrorAction Stop
     return ($raw -match '"remarks"\s*:\s*"CFST-AUTO-mux"')
+  } catch { return $true }
+}
+
+function Test-TunnelInUse {
+  # 读 data\proxy_mode（Set-OpencodeProxy.ps1 / Watch-OpencodeProxy.ps1 维护）。
+  # 只有明确写着 direct 才算"隧道没在用"；读不到 / 内容异常一律当 proxy 处理——
+  # 和守卫一同样的取向：宁可多跑（浪费点流量），也不要静默停摆让校园网失去保护。
+  try {
+    if (-not (Test-Path $modeFile)) { return $true }
+    $m = ([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower()
+    return ($m -ne 'direct')
   } catch { return $true }
 }
 
@@ -226,21 +245,33 @@ while ($true) {
   }
   $waitLogged = $false
 
-  # 每 10 轮复查一次当前跑的是不是 mux 配置：切到别的节点就暂停，换回来自动恢复
+  # 每 10 轮复查一次：配置是不是 mux + 隧道是不是真的在用。任一不满足就暂停，
+  # 恢复条件满足后自动 RESUME（并重建指纹表，避免把恢复瞬间的握手算成假重连）。
   if (($round % 10) -eq 0) {
-    if (-not (Test-MuxProfileActive)) {
-      if (-not $pausedForProfile) {
-        Write-Host "[PAUSE] v2rayN 当前配置不是 CFST-AUTO-mux（切到别的节点了），心跳暂停，每 60s 复查"
-        Write-Health "[PAUSE] 当前配置不是 mux，心跳暂停（不白烧当前节点的流量）"
-        $pausedForProfile = $true
+    $profileOk = Test-MuxProfileActive
+    $tunnelOk  = Test-TunnelInUse
+    $pauseReason = ''
+    if (-not $profileOk) { $pauseReason = 'profile' }
+    elseif (-not $tunnelOk) { $pauseReason = 'direct' }
+
+    if ($pauseReason -ne '') {
+      if ($pausedReason -ne $pauseReason) {
+        if ($pauseReason -eq 'profile') {
+          Write-Host "[PAUSE] v2rayN 当前配置不是 CFST-AUTO-mux（切到别的节点了），心跳暂停，每 60s 复查"
+          Write-Health "[PAUSE] 当前配置不是 mux，心跳暂停（不白烧当前节点的流量）"
+        } else {
+          Write-Host "[PAUSE] 当前网络不需要隧道（proxy_mode=direct，多半是手机热点），心跳暂停，每 60s 复查"
+          Write-Health "[PAUSE] proxy_mode=direct（隧道未使用，如手机热点），心跳暂停（省流量、省握手）"
+        }
+        $pausedReason = $pauseReason
       }
       Start-Sleep -Seconds 60
       continue
     }
-    if ($pausedForProfile) {
-      Write-Host "[RESUME] 已切回 CFST-AUTO-mux，心跳恢复"
-      Write-Health "[RESUME] 已切回 mux 配置，心跳恢复（指纹表重建）"
-      $pausedForProfile = $false
+    if ($pausedReason -ne '') {
+      Write-Host "[RESUME] 配置=mux 且隧道在用，心跳恢复"
+      Write-Health "[RESUME] 守卫恢复（mux 配置 + proxy_mode=proxy），心跳恢复（指纹表重建）"
+      $pausedReason = ''
       $nodeIps = Get-NodeIps
       $tuples = @{}
     }
