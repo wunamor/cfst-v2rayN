@@ -13,6 +13,9 @@ CFST/
 ├── Main.ps1            # 主控脚本（唯一入口，串行调度三个子模块）
 ├── Start-Server.vbs    # 静默启动本地 HTTP 订阅服务
 ├── Start-KeepAlive.vbs # 静默启动 mux 心跳保活守护
+├── Start-ProxyWatch.vbs # 静默启动 opencode 代理自动切换守护
+├── Start-ShimProxy.vbs # 静默启动本地代理转发器（HTTPS_PROXY 永久指向它）
+├── Reload-Core.vbs     # 由计划任务 CFST-Reload-Core（提权）调用的内核重载入口
 ├── cfst.exe            # CloudflareSpeedTest（第三方，需自行下载，不入库）
 ├── .env                # 私密配置（不入库，见下方"配置"）
 ├── .env.example        # 配置模板
@@ -22,8 +25,11 @@ CFST/
 │   ├── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt）
 │   ├── Check-Node-Life.ps1  # 存活台账（纯 TCP，看不见软封锁）
 │   ├── Keep-Mux-Alive.ps1   # mux 心跳保活：把 30 条会话一直吊住，每个 IP 只握 1 次手
-│   ├── Set-OpencodeProxy.ps1 # 开关 opencode 走隧道（用户级 HTTPS_PROXY/NO_PROXY，按网络身份自动判断）
-│   └── Watch-OpencodeProxy.ps1 # 常驻守护：网络一变就重新判断开/关代理（全自动）
+│   ├── Reload-Core.ps1      # 订阅更新后内核没换 IP 时，重启 v2rayN 让新配置真正生效
+│   ├── Install-ReloadTask.ps1 # 一次性注册提权任务 CFST-Reload-Core（需管理员）
+│   ├── Proxy-Shim.py        # 本地 HTTP 代理：按 data\proxy_mode 逐条决定 直连 / 转隧道
+│   ├── Set-OpencodeProxy.ps1 # 切换 opencode 直连/隧道（只写 proxy_mode 一行，不改环境变量）
+│   └── Watch-OpencodeProxy.ps1 # 常驻守护：网络一变就重新判断 + 每轮体检 shim 端口
 ├── data/               # 运行产物（不入库）
 └── temp/               # 临时文件（不入库）
 ```
@@ -54,12 +60,13 @@ Copy-Item .env.example .env
 | `CFST_TOXIC_PREFIXES` | 毒瘤网段黑名单：逗号分隔 IP 前缀数组，**Ping 阶段**过滤（改完即时对缓存生效，无需重新拉取） | `162.159,162.158,108.162,172.66` |
 | `CFST_SKIP_CLEAN` | `1` 跳过毒瘤网段过滤（试水用；TCP Ping 无法识别 WARP 死段，慎用） | `0` |
 | `CFST_RAW_LINKS` | 手动维护的节点原始链接（`vmess://`、`vless://` 等，`;` 分隔多条），原样合入订阅；协议头校验，内容透传 | `vless://...` |
-| `CFST_LOCAL_HTTP_PORT` | mux 配置里额外的 **HTTP 代理入口**端口（0=关闭）。主入口 10808 已经是 mixed（SOCKS+HTTP 同端口），这个是备用口 | `10809` |
-| `CFST_OPENCODE_PROXY_PORT` | `Set-OpencodeProxy.ps1` 写进 `HTTPS_PROXY` 的端口。默认 10808（v2rayN 主监听口，mixed，换任意节点都在） | `10808` |
-| `CFST_OPENCODE_CAMPUS_SSID` | 校园网 SSID 名单（逗号分隔、忽略大小写）。**命中就走隧道，其余直连**——判据是网络身份，不是连通性 | `ZJPU-WLAN` |
+| `CFST_LOCAL_HTTP_PORT` | mux 配置里额外的 **HTTP 代理入口**端口（0=关闭）。注意：实测 v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`，这个 10809 并不在监听——要 HTTP 代理口请用 10808（mixed，同端口同时说 SOCKS 和 HTTP） | `10809` |
+| `CFST_PROXY_SHIM_PORT` | `Proxy-Shim.py` 的监听端口，也就是 `HTTPS_PROXY` **永久指向**的端口。别贴着 xray 的端口段（实测它占 10808/10810/10812 且会随 inbound 数量漂移） | `10815` |
+| `CFST_TUNNEL_PORT` | shim 在 `proxy` 模式下转发到的隧道入口（v2rayN 的 mixed 口） | `10808` |
+| `CFST_OPENCODE_CAMPUS_SSID` | 校园网 SSID 名单（逗号分隔、忽略大小写）。**命中就写 `proxy`，其余写 `direct`**——判据是网络身份，不是连通性 | `ZJPU-WLAN` |
 | `CFST_PROXY_WATCH` | `1` 启用常驻守护（`Start-ProxyWatch.vbs`，已挂启动目录），`0` 关闭 | `1` |
-| `CFST_PROXY_WATCH_INTERVAL` | 守护轮询间隔（秒）：网络名一变就重新判断 | `10` |
-| `CFST_PROXY_WATCH_RESTART` | `1` 网络切换后自动 `opencode service restart` 让新环境立刻生效（会中断当时的 opencode 会话），`0` 只改变量 | `1` |
+| `CFST_PROXY_WATCH_INTERVAL` | 守护轮询间隔（秒）：网络名一变就重新判断；另外每轮体检 shim 端口，挂了自动捞回 | `10` |
+| `CFST_PROXY_WATCH_RESTART` | `1` 允许在**首次把 `HTTPS_PROXY` 迁到 shim 端口**时自动 `opencode service restart`（会中断当时的会话）。之后正常切网不再需要重启，这个开关基本不会再触发 | `1` |
 | `CFST_KEEPALIVE` | `1` 启用 mux 心跳保活（默认），`0` 关闭 | `1` |
 | `CFST_KEEPALIVE_INTERVAL` | 轮间空档（秒）= 一轮跑完后再等多久。一轮实测 1.5~5 秒，所以这里不是周期；**必须小于 mux 会话空闲窗口（实测约 9 秒）** | `3` |
 | `CFST_KEEPALIVE_CONCURRENCY` | 每轮并发请求数 = 要保活的 mux 会话数，**必须等于节点数**（少了热点集合会随轮次漂移，等于没保活） | `30` |
@@ -325,30 +332,37 @@ Get-Content data\mux_health.log -Tail 20
 - 若 30 路摊薄 + mux + 心跳下仍然几分钟成批全灭 → 才是校园策略真的变了，走「升级触发条件」
 - 想看某个 IP 到底撑了多久：台账里 `FirstDead - FirstSeen` 即下限（探测间隔内可能更早死亡）
 
-**让 opencode 在校园网里可用（同一个根因）**：校园网拦 `api.opencode.ai` / `models.opencode.ai` 的理由和拦 CF 优选 IP 完全一样——它们解析到 `172.66.173.149`、`172.67.x`，正是毒瘤段名单里那些地址。症状是 opencode 每 5 分钟报一次 `Failed to fetch models.dev`（10 秒超时）、模型全挂。解法是让它复用本项目的隧道：
+**让 opencode 在校园网里可用（同一个根因）**：校园网拦 `api.opencode.ai` / `models.opencode.ai` 的理由和拦 CF 优选 IP 完全一样——它们解析到 `172.66.173.149`、`172.67.x`，正是毒瘤段名单里那些地址。症状是 opencode 每 5 分钟报一次 `Failed to fetch models.dev`（10 秒超时）、模型全挂。解法是让它复用本项目的隧道，**由 `Proxy-Shim` 逐条连接决定走法**：
 
 ```powershell
 # 推荐：什么都不用管 —— 常驻守护（Start-ProxyWatch.vbs，已挂启动目录）每 10 秒看一眼
-# 当前网络，校园网自动开代理、切到手机流量自动关。也可以手动跑一次同样的判断：
+# 当前网络，校园网自动写 proxy、切到手机流量自动写 direct；shim 本身也挂在启动目录。
+# 手动跑一次同样的判断：
 .\scripts\Set-OpencodeProxy.ps1 -Action AutoDetect
 
-# 看状态（当前网络名 + 判定 + 变量 + 端口 + 后台服务 + 守护进程）
+# 看状态（网络名 + 判定 + proxy_mode + shim 端口 + 隧道口 + 后台服务在连谁 + 守护进程）
 .\scripts\Set-OpencodeProxy.ps1 -Action Status -Probe
 
-# 强制开 / 强制关（逃生口）
+# 强制走隧道 / 强制直连（都只是改 data\proxy_mode 一行，立刻生效、不重启任何东西）
 .\scripts\Set-OpencodeProxy.ps1 -Action On
 .\scripts\Set-OpencodeProxy.ps1 -Action Off
+
+# 逃生口：彻底清掉代理变量，连 shim 都不经过（shim 自己有 bug 时用）
+.\scripts\Set-OpencodeProxy.ps1 -Action Clear
 ```
 
+机制：`HTTPS_PROXY` **永远**指向本地 shim（默认 `http://127.0.0.1:10815`），它按 `data\proxy_mode` 决定每条连接的去向——`proxy` 就把 HTTP CONNECT 转给 v2rayN 的 `10808` mixed 口走隧道，`direct` 就自己直连目标站。**切换网络不再修改环境变量**，所以不存在"改了变量但要重启才生效"的问题。
+
 - **判据是网络身份，不是连通性测试**（2026-11-08 实测推翻旧方案）：早先的 AutoDetect 用 curl 直连 `api.opencode.ai` / `models.opencode.ai`，任一超时就当校园网。实测这条判据不成立——**两种网络下这两个域名都能直连成功**（校园 0.8~2.0s、热点 8.0s；两者同时解析到 `104.20.32.17` 与 `172.66.173.149`，curl 撞上哪个纯看运气），甚至强制打 `172.66.173.149` 也是 `200/6.4s`。"通/不通"区分不了校园网和手机流量，反而会把校园网误判成「不需要代理」。现在改成读**默认路由网卡对应的连接名**（WLAN 的 `Name` 就是 SSID），命中 `CFST_OPENCODE_CAMPUS_SSID`（默认 `ZJPU-WLAN`）→ 走隧道，其余 → 直连，读不到就不猜。零流量、零 CF 握手、毫秒级。
-- **状态一变会自动重启 opencode 后台服务**：真正发请求的是 `opencode serve --service`，它的进程环境在启动那一刻就定格。脚本在切换后用分离进程调 `opencode service restart`，新服务直接带上新环境——**不用再重开终端**。代价是会中断当时正在跑的 opencode 会话（切网本来就会断）；`CFST_PROXY_WATCH_RESTART=0` 可关掉自动重启。
-- **判定该走隧道但 10808 没监听时不会硬写**：写了等于把 opencode 指向一个连不通的代理、彻底打死。脚本会返回「稍后重试」，守护进程 30 秒后再来一次，等 v2rayN 起来。
-- **为什么是 10808、为什么是 mixed**：opencode 是 Bun 编译的原生二进制，`fetch` 认 `HTTPS_PROXY`，但遇到 SOCKS 直接抛 `UnsupportedProxyProtocol`（实测）。而 v2rayN 生成的 inbound 全是 `mixed`（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`：`inbound.protocol = nameof(EInboundProtocol.mixed)`，端口 `LocalPort + (int)protocol`），同一个端口既说 SOCKS 也说 HTTP。我们那份 Custom 整包配置会覆盖它的 inbounds，所以 `Gen-Sub` 里也写成 `mixed` —— 这样**不管你现在挂的是 mux 配置还是某个 SG 节点，`127.0.0.1:10808` 都在、都能当 HTTP 代理用**，不用每换一次节点就改配置。`ALL_PROXY=socks5://...` 这种写法只会把事情搞坏。
+- **为什么不靠"改环境变量 + 重启服务"（2026-11-08 实测踩坑后改掉）**：真正发请求的是常驻的 `opencode serve --service`，它的进程环境在**启动那一刻就定格**。守护改完注册表再去 `opencode service restart`，会和一个**切网前就存在的 opencode 客户端**抢着拉起服务——那个客户端进程环境里还带着旧值，它一拉起就把新值污染回去。实测守护日志写着 `[RESTART] ok（pid 26244 → 23712）`，可活着的其实是 15 秒前由旧客户端拉起的 pid 22804，`HTTPS_PROXY` 仍是校园时代的 10808：判据看着全绿，实际没切换。现在环境变量恒定不变，竞态从根上消失，**切网也不再需要重启任何进程**（实测两个方向的切换都不改变量、不动 pid）。只有首次把 `HTTPS_PROXY` 迁到 shim 端口时会重启一次服务。
+- **隧道没起来不会把 opencode 打死**：`proxy` 模式下 shim 发现 `10808` 连不上就自动降级直连（`data\shim_proxy.log` 里 `[FALLBACK]`），实测把隧道口指向不存在的端口后 `cp.cloudflare.com` 依然 `204/2.7s`。老做法是"端口没监听就 `exit 2` 干等 30 秒"，现在这条路径已经不需要了。
+- **shim 挂了会自动被捞回来**：`HTTPS_PROXY` 永久指向它，所以它就是单点。守护每轮体检该端口（进程内 CIM 查询，约 50ms），没监听就借 `AutoDetect` 重新拉起。实测：手动杀掉 shim 后 **25 秒**恢复，日志 `reason=shim-down`。
+- **为什么隧道口是 10808、为什么是 mixed**：opencode 是 Bun 编译的原生二进制，`fetch` 认 `HTTPS_PROXY`，但遇到 SOCKS 直接抛 `UnsupportedProxyProtocol`（实测）。而 v2rayN 生成的 inbound 全是 `mixed`（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`），同一端口既说 SOCKS 也说 HTTP，所以**不管当前挂的是 mux 整包配置还是某个普通节点，`127.0.0.1:10808` 都能当 HTTP 代理用**。注意：`Gen-Sub` 里那个 `CFST_LOCAL_HTTP_PORT=10809` 备用口实测**并没有在监听**（v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`，实际只有 10808/10810），别拿它当依赖；另外 shim 的端口也**别贴着 10808 段**——xray 会占 10808/10810/10812 并随 inbound 数量往上漂移，所以默认用 10815。
 - **`NO_PROXY` 一定要设**：opencode 的客户端要访问它自己起的 localhost API，被代理掉之后症状是「模型列表 0 条」，看着像代理把程序搞坏了，其实是内部调用被劫持（踩过）。脚本已带上 `127.0.0.1,localhost,::1` 与内网段。
-- **手动 On/Off 时仍要重开终端**：`AutoDetect` 路径会自己重启后台服务；但如果你用 `-Action On/Off` 且加了 `-NoRestart`（或 `CFST_PROXY_WATCH_RESTART=0`），就还是老规矩——重开终端 + 重启 `opencode serve --service`，否则症状照旧（`opencode run` 会卡死几分钟）。
+- **手动 On/Off 立刻生效、不用重开终端**：它只改 `data\proxy_mode`，shim 下一条新连接就按新模式走。老的"改了环境变量要重开终端 / 重启服务"这一整套约束随环境变量方案一起作废。
 - **换到别的节点/订阅时**：opencode 自动跟着走当前节点，不用做任何事；心跳保活脚本会自己 `[PAUSE]`（否则会白烧那个节点的流量），切回 `CFST-AUTO-mux` 后 `[RESUME]`。
-- **实测**：`api.opencode.ai` 经该入口 `404/1.4s`（= 到达，只是路径不存在）、`models.opencode.ai/api.json` `200`、`bilibili` 仍 `0.16s` 直连（分流照常生效），并真实跑通一次免费模型：`opencode run --standalone -m opencode/deepseek-v4.1-flash-free` → 10.1 秒返回「通了」。`mixed` 端口本身也验证过：同一端口 `http://` 与 `socks5h://` 都 `200`。
-- **副作用要知情**：这是**用户级**环境变量，会影响所有认代理的程序（curl / npm / python 等）。它们本来也要靠这条隧道出网，所以正常；但若 v2rayN 内核没跑，这些程序会一起失败——此时先 `-Action Off`。
+- **实测**：校园网下 `api.opencode.ai` 经隧道 `404/1.4s`（= 到达，只是路径不存在）、`opencode run --standalone -m opencode/deepseek-v4.1-flash-free` 10.1 秒拿到回复。shim 上线后（2026-11-08 热点）：`direct` 模式 `api.opencode.ai 404/1.2s`、`bilibili 200/0.26s`；`proxy` 模式经隧道 `cp.cloudflare.com 204/0.88s`；隧道口指坏时 `[FALLBACK]` 后仍 `204/2.7s`；`Status` 里 `opencode 后台 … 连 shim=2 条 / 直连隧道=0 条` 直接证明服务确实在用 shim，而不是靠"环境变量看起来对了"。
+- **副作用要知情**：`HTTPS_PROXY` 是**用户级**变量，会影响所有认代理的程序（curl / npm / python 等）——现在它们统一走 shim，直连/隧道跟着同一份 `proxy_mode` 切换，这通常是好事；而且 shim 在隧道不可用时自动降级直连，所以 v2rayN 没跑也不会把这些程序一起打死。真怀疑 shim 本身出问题时，`-Action Clear` 一键绕过它（顺带清掉全部代理变量）。
 
 **已知不可行的路**（2026-10-31 全部实测排除，别再回头试）：
 
@@ -391,6 +405,37 @@ TLS 分片、gRPC 在客户端侧同样改不了"握手次数"这个判据，暂
 | ① IP 层 | `Test-NetConnection <不通节点IP> -Port 443`，再对照一个通的节点 | 不通=TCP 超时 且 同订阅有节点通 → 单 IP 阵亡，重跑 `Main.ps1` 即愈 |
 | ② 链路层 | `curl.exe -sk -D - -o NUL -m 10 --resolve <域名>:443:<通的CF IP> -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" https://<域名><path>` | `101 Switching Protocols`=全链路健康；`502` 且 `Server: openresty`=源站段坏（CF 返回的 502 是 HTML，源站透传的 502 常为 text）；`52x`=回源断/证书不匹配 |
 | ③ 源站层 | VPS 上 `tail -n 20 <站点error.log>` | `connect() failed (111) upstream:"http://..."`=反代目标地址/端口笔误；`SSL_do_handshake failed ... upstream https`=目标填成了 https；无日志=server_name 没命中该站点 |
+
+### 订阅更新了但内核没换 IP（2026-11-08 定案，必看）
+
+v2rayN 对 `ConfigType=Custom` 的整包配置订阅，**每 30 分钟会把新内容下载进 `guiConfigs\<uuid>.json`，但不会重新应用到运行中的内核**：`binConfigs\config.json` 一直停在旧内容，`xray.exe` 从早上开到晚上都是同一批 IP。
+
+实测证据（2026-11-08）：
+
+| 文件 | 修改时间 | 节点 IP |
+|---|---|---|
+| `data\surviving_ips.txt`（09:01 生成） | 09:01:36 | A 批 |
+| `guiConfigs\<uuid>.json`（v2rayN 已下载） | 10:02:45 | A 批（与台账 30/30 一致） |
+| `binConfigs\config.json`（内核在跑） | 08:32:45 | Z 批（与 A 批交集 **0/30**） |
+
+后果有两个，都很隐蔽：
+
+1. **换血形同虚设**：新 IP 进了订阅、也被写进 `burned_ips.txt` 进入冷却，却从没被使用过——冷却池被白白消耗。
+2. **心跳判据失明**：`Keep-Mux-Alive.ps1` 早先按 `surviving_ips.txt` 过滤连接，而内核连的是旧 IP，交集 0 → `alive=0`、`newconn` 恒为 0。那**不是"零握手"，是"根本没在数"**。
+
+现在由 `scripts\Reload-Core.ps1` + 提权任务 `CFST-Reload-Core` 兜住：
+
+- `Keep-Mux-Alive.ps1` 每 10 轮（约 5 分钟）比较「`guiConfigs` 里最新 mux 配置」与「`binConfigs\config.json`」的节点 IP 集合，不一致就 `schtasks /run /tn CFST-Reload-Core`；
+- 重载脚本**直接重启 v2rayN**（实测 v2rayN 没有内核看门狗：杀掉 `xray.exe` 后 20 秒内不会自己拉起，代理会一直死着），约 8 秒恢复；
+- 心跳的判据来源也改成 `binConfigs\config.json`（内核真正在跑的），再也不会因配置漂移而失明。
+
+任务只需注册一次（需要管理员，会弹一次 UAC）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-ReloadTask.ps1
+```
+
+为什么必须提权：v2rayN 由计划任务 `v2rayNAutoRun_*` 以 `RunLevel=Highest` 拉起，普通权限 `Stop-Process` 会被拒绝（"拒绝访问"），杀不掉也拉不起。新任务用 `RunLevel=Highest + LogonType=Interactive`，配 `wscript.exe`（GUI 子系统，无控制台窗口）调 VBS，全程无窗口、无 UAC。
 
 ### 升级触发条件
 

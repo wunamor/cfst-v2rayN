@@ -108,11 +108,43 @@ function Invoke-LogRotation {
   } catch { }
 }
 
-# 节点 IP 列表：用项目自己的产物（与本轮订阅一致），只用来数会话、不做任何写操作
+# 节点 IP 列表：**读内核真正在跑的配置**（binConfigs\config.json），只用来数会话、不做任何写操作。
+# 曾经读 data\surviving_ips.txt（台账），2026-11-08 踩坑：v2rayN 更新订阅后并不会重载内核，
+# 台账（新 IP）与内核实际连的（旧 IP）交集 0/30 → alive 恒 0、newconn 恒 0。那**不是"零握手"，
+# 是"根本没在数"**（判据彻底失明，且看不出来）。必须以内核在跑的配置为准。
 function Get-NodeIps {
-  $f = Join-Path $ProjectRoot 'data\surviving_ips.txt'
-  if (-not (Test-Path $f)) { return @() }
-  return @(Get-Content $f -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath) -or -not (Test-Path $V2rayNConfigPath)) { return @() }
+  try {
+    $j = Get-Content $V2rayNConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    return @($j.outbounds | Where-Object { $_.settings.vnext } | ForEach-Object { $_.settings.vnext[0].address } | Where-Object { $_ })
+  } catch { return @() }
+}
+
+# v2rayN 已下载的最新 mux 配置里的节点 IP（用来和"内核在跑的"比，判断是否需要重载）
+function Get-LatestMuxProfileIps {
+  if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath)) { return @() }
+  $guiDir = Join-Path (Split-Path (Split-Path $V2rayNConfigPath -Parent) -Parent) 'guiConfigs'
+  if (-not (Test-Path $guiDir)) { return @() }
+  $cands = @(Get-ChildItem $guiDir -Filter '*.json' -File -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 5)
+  foreach ($f in $cands) {
+    try {
+      $j = Get-Content $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+      if ([string]$j.remarks -eq 'CFST-AUTO-mux') {
+        return @($j.outbounds | Where-Object { $_.settings.vnext } | ForEach-Object { $_.settings.vnext[0].address } | Where-Object { $_ })
+      }
+    } catch { }
+  }
+  return @()
+}
+
+function Test-ConfigDrift {
+  $run = Get-NodeIps
+  $new = Get-LatestMuxProfileIps
+  if ($run.Count -eq 0 -or $new.Count -eq 0) { return $false }
+  if ($run.Count -ne $new.Count) { return $true }
+  foreach ($ip in $new) { if ($run -notcontains $ip) { return $true } }
+  return $false
 }
 
 function Test-SocksReady {
@@ -148,17 +180,6 @@ function Get-RoundArgs([int]$RoundNo) {
 Write-Host "[RUN] 心跳保活启动：$Concurrency 路并发背靠背，轮间睡 ${Interval}s，单请求超时 ${MaxTime}s -> http://$TargetHost$TargetPath（socks 127.0.0.1:$SocksPort）"
 Write-Health "[START] interval=${Interval}s concurrency=$Concurrency maxtime=${MaxTime}s target=$TargetHost$TargetPath"
 
-$nodeIps = Get-NodeIps
-$round = 0
-$badStreak = 0
-$backoff = 1
-$waitLogged = $false
-# 连接指纹表：RemoteAddress|LocalPort。出现新指纹 = xray 新建了一条到节点的 TCP 连接
-# = 一次 TLS 握手。这是本项目真正要压到 0 的量，直接写进健康日志。
-$tuples = @{}
-$winNewConn = 0
-$pausedForProfile = $false
-
 # ---- 当前 v2rayN 配置守卫（2026-11-07）----
 # 用户不总是在校园网：切到别的节点/订阅后，30 路心跳会白烧那个节点的流量，
 # 而且 alive 恒为 0（节点 IP 集合对不上），还会把 backoff 一路拉高。
@@ -171,6 +192,18 @@ if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath)) {
     $V2rayNConfigPath = Join-Path (Split-Path (Split-Path $dbPath -Parent) -Parent) 'binConfigs\config.json'
   }
 }
+
+$nodeIps = Get-NodeIps
+$round = 0
+$badStreak = 0
+$backoff = 1
+$waitLogged = $false
+# 连接指纹表：RemoteAddress|LocalPort。出现新指纹 = xray 新建了一条到节点的 TCP 连接
+# = 一次 TLS 握手。这是本项目真正要压到 0 的量，直接写进健康日志。
+$tuples = @{}
+$winNewConn = 0
+$pausedForProfile = $false
+$lastReloadTry = [datetime]::MinValue
 
 function Test-MuxProfileActive {
   # 读不到 / 解析失败时一律返回 $true：宁可继续心跳，也不要因为守卫误判而静默停摆
@@ -210,6 +243,29 @@ while ($true) {
       $pausedForProfile = $false
       $nodeIps = Get-NodeIps
       $tuples = @{}
+    }
+  }
+
+  # 每 10 轮（约 5 分钟）查一次"配置漂移"：v2rayN 已经把新订阅下载进 guiConfigs 了，
+  # 但内核还在跑旧配置（2026-11-08 实测它不会自己重载）。漂移就触发提权任务重启 v2rayN，
+  # 否则 6 小时换血形同虚设——新 IP 进了订阅、进了 burned 冷却，却从没被使用。
+  if (($round % 10) -eq 0) {
+    if (((Get-Date) - $lastReloadTry).TotalMinutes -ge 10) {
+      if (Test-ConfigDrift) {
+        $lastReloadTry = Get-Date
+        Write-Host '[RELOAD] 订阅已更新但内核仍在跑旧配置，触发 CFST-Reload-Core'
+        Write-Health '[RELOAD] 检测到配置漂移（订阅已更新、内核未重载），触发 CFST-Reload-Core'
+        try { schtasks /run /tn CFST-Reload-Core 2>&1 | Out-Null } catch { }
+        # 重载要重启 v2rayN（约 10 秒）。等它落定再重建指纹表，否则这段窗口会把判据打瞎。
+        Start-Sleep -Seconds 20
+        $fresh = Get-NodeIps
+        if ($fresh.Count -gt 0) {
+          $nodeIps = $fresh
+          $tuples = @{}
+          $winNewConn = 0
+          Write-Health '[ROTATE] 重载完成，按新配置重建指纹表（下一轮 newconn = 本次换血的握手成本）'
+        }
+      }
     }
   }
 

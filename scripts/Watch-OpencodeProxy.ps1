@@ -4,16 +4,19 @@
 )
 
 # ============================================================================
-# opencode 代理自动切换守护：网络变了就自动开/关代理，不需要用户手动跑命令
+# opencode 代理自动切换守护：网络变了就自动改 直连/隧道，不需要用户手动跑命令
 # ============================================================================
-# 判据与动作全部在 Set-OpencodeProxy.ps1 -Action AutoDetect 里（网络身份 = SSID，
-# 不是连通性测试）。本脚本只负责"什么时候去跑它"：
+# 实际判定与动作全部在 Set-OpencodeProxy.ps1 -Action AutoDetect 里（网络身份 = SSID，
+# 不是连通性测试；动作只是写 data\proxy_mode 一行）。本脚本只负责"什么时候去跑它"：
 #   - 每 Interval 秒读一次当前网络名（进程内调用，几十毫秒，零流量）
-#   - 网络名变了 → 跑一次 AutoDetect（它自己会判断要不要改、要不要重启）
-#   - AutoDetect 返回 2（判定该走隧道但 10808 没监听）→ 30 秒后重试，
-#     避免 v2rayN 还没起来时把 opencode 指向一个连不通的代理
-#   - 状态没变就什么都不做（幂等；顺带避免频繁写用户环境变量——
-#     连续 SetEnvironmentVariable 会广播 WM_SETTINGCHANGE，遇到卡死的窗口进程会把脚本拖住）
+#   - 网络名变了 → 跑一次 AutoDetect
+#   - 每轮体检一次 Proxy-Shim 端口：HTTPS_PROXY 永久指向 shim，shim 死了就等于
+#     opencode 死了，所以借 AutoDetect 把它捞回来（该函数内部会 Start-Shim）
+#   - AutoDetect 返回 2（shim 起不来）→ 30 秒后重试
+#   - 状态没变就什么都不做（幂等）
+#
+# 注意：2026-11-08 起不再改环境变量，所以也**不再频繁重启 opencode 后台服务**——
+# 只有首次把 HTTPS_PROXY 迁到 shim 端口时会重启一次。
 #
 # 日志：data\opencode_proxy.log，每行一条，超过 2MB 轮转成 .1
 # 单实例：Local\CFST-OpencodeProxyWatch 互斥量，重复启动直接退出
@@ -100,7 +103,18 @@ $lastNet = $null
 $retryPending = $false
 $nextRetry = [datetime]::MinValue
 
-Write-WatchLog ("[START] 间隔 {0}s，校园 SSID={1}" -f $Interval, $(if ($env:CFST_OPENCODE_CAMPUS_SSID) { $env:CFST_OPENCODE_CAMPUS_SSID } else { 'ZJPU-WLAN（默认）' }))
+# shim 体检：HTTPS_PROXY 永久指向它，所以 shim 一挂 opencode 就挂，每轮都查。
+# （端口探测走进程内 CIM，约 50ms、零流量，不需要额外节流）
+$ShimPort = 10815
+$pp = 0
+if ([int]::TryParse([Environment]::GetEnvironmentVariable('CFST_PROXY_SHIM_PORT'), [ref]$pp) -and $pp -gt 0) { $ShimPort = $pp }
+
+function Test-PortListening([int]$Port) {
+  try { return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) }
+  catch { return $false }
+}
+
+Write-WatchLog ("[START] 间隔 {0}s，校园 SSID={1}，每轮体检 shim 端口 {2}" -f $Interval, $(if ($env:CFST_OPENCODE_CAMPUS_SSID) { $env:CFST_OPENCODE_CAMPUS_SSID } else { 'ZJPU-WLAN（默认）' }), $ShimPort)
 
 while ($true) {
   $name = Get-NetworkName
@@ -115,6 +129,11 @@ while ($true) {
   } elseif ($retryPending -and $now -ge $nextRetry) {
     $needRun = $true
     $reason = 'retry'
+  } elseif (-not (Test-PortListening $ShimPort)) {
+    # HTTPS_PROXY 永久指向 shim，shim 死了就等于 opencode 死了。
+    # 借 AutoDetect 把它捞回来（该函数内部会 Start-Shim）。
+    $needRun = $true
+    $reason = 'shim-down'
   }
 
   if ($needRun) {

@@ -1,52 +1,52 @@
 ﻿param(
-  [ValidateSet('On', 'Off', 'Status', 'AutoDetect')]
+  [ValidateSet('On', 'Off', 'Status', 'AutoDetect', 'Clear')]
   [string]$Action = 'Status',
-  [int]$Port = 0,
   [switch]$Probe,
-  [switch]$NoRestart   # 只改环境变量、不重启 opencode 后台服务（调试用）
+  [switch]$NoRestart      # 不重启 opencode 后台服务（调试用）
 )
 
 # ============================================================================
-# 让 opencode 走 CFST 的隧道（校园网下 opencode / 免费 Zen 模型连不上的解法）
+# opencode 直连 / 走隧道的自动切换（Proxy-Shim 方案，2026-11-08 定案）
 # ============================================================================
-# 实测（2026-11-07 校园网 ZJPU-WLAN）：
-#   - api.opencode.ai -> 172.66.173.149、models.opencode.ai -> 172.67.x，都落在毒瘤段，
-#     校园网内直连 100% 超时；走隧道 api.opencode.ai 404/1.3s（到达）、
-#     opencode/deepseek-v4.1-flash-free 一次真实对话 10.1s 拿到回复。
-#   - opencode 是 Bun 编译的原生二进制：fetch 认 HTTPS_PROXY / http_proxy，
-#     但 SOCKS 直接报 UnsupportedProxyProtocol —— 所以它必须走一个"说 HTTP"的端口。
-#     这里用 127.0.0.1:10808：v2rayN 生成的 inbound 全是 mixed（SOCKS+HTTP 同端口，
-#     见 ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs），我们生成的
-#     mux 整包配置也把 10808 写成 mixed，所以**换到任意节点都还在**（2026-11-07 定案）。
-#   - 必须同时设 NO_PROXY：opencode 的客户端要访问它自己起的 localhost API，
-#     不设 NO_PROXY 会把内部调用一起代理掉，表现为"模型列表 0 条"（踩过）。
+# 结论先说：**不再按网络改环境变量**。HTTPS_PROXY 永久指向本地 shim
+# （默认 http://127.0.0.1:10815），切网只是往 data\proxy_mode 写一行
+# 'direct' / 'proxy'，由 shim 逐条连接决定去向：
+#   proxy  → HTTP CONNECT 给 v2rayN 的 mixed 入口（10808）→ 走 CF 隧道
+#   direct → 自己直连目标站
+#   proxy 但隧道没起来 → shim 自动降级直连（日志 [FALLBACK]），不把调用方打死
 #
-# 只在"用户环境变量"层面开关，不动系统级，随时可 Off 还原。
+# ---- 为什么废弃"改环境变量 + 重启服务"的老做法（实测踩坑）----
+# 环境变量只对新进程生效，而真正发请求的是常驻的 `opencode serve --service`，
+# 它的环境在启动那一刻就定格。守护进程改完变量再去 `opencode service restart`，
+# 会和一个**切网前就存在的 opencode 客户端**抢着拉起服务：那个客户端进程环境里
+# 还带着旧值，它一拉起就把新值污染回去，重启赢不了这个竞态。
+# 实测（2026-11-08 热点 lyc-phone）：守护 14:00:19 报 `[RESTART] ok`，但 14:00:15
+# 由旧客户端（pid 6324，13:59:24 启动）拉起的 serve（pid 22804）才是活着的实例，
+# 它的 HTTPS_PROXY 仍是校园时代的 10808 —— 判据看起来一切正常，实际没切过来。
+# 现在环境变量恒定不变，竞态从根上消失，也不再需要重启任何进程。
 #
-# ---- 判据为什么不是"连通性测试"（2026-11-08 实测定案）----
-# 早先的 AutoDetect 用 curl 直连 api/models.opencode.ai，任一超时就算校园网。实测这条
-# 判据不成立：
-#   热点 lyc-phone ：models 200 / 8.0s（贴着超时线）、api 404 / 1.2s
-#   校园 ZJPU-WLAN ：models 200 / 0.8~2.0s、api 404 / 0.36s，强制打 172.66.173.149
-#                    也是 200 / 6.4s
-# 两种网络**都能通**，而且两个域名都同时解析到 104.20.32.17（正常）和 172.66.173.149
-# （毒瘤段），curl 先撞上哪个纯看运气。也就是说"通/不通"根本无法区分校园网与手机流量，
-# 反而会把校园网误判成"不需要代理"，让 opencode 在校园网直接不可用。
+# ---- 另一个坑：不要用 [Environment]::SetEnvironmentVariable ----
+# 实测（2026-11-08）：它每次都广播 WM_SETTINGCHANGE，本机有挂起窗口时单次调用
+# 18.3 秒，连写 7 个变量直接把脚本挂死。改成直写 HKCU\Environment + 自己用
+# SendMessageTimeout（100ms + SMTO_ABORTIFHUNG）广播，注册表写入 13ms、整套 <50ms。
+# 因为现在只在**首次迁移**时才动环境变量，这条路径已经极少走到了。
 #
-# 现在改用**网络身份**：默认路由网卡对应的连接名（WLAN 的 Name 就是 SSID），
-# 命中 CFST_OPENCODE_CAMPUS_SSID（默认 ZJPU-WLAN，逗号分隔、忽略大小写）→ 走隧道，
-# 其余 → 直连。零流量、零 CF 握手、毫秒级、100% 确定，也正好是"只有校园网才绕 CF"。
-# 读不到网络身份（有线/隐藏网络）时不猜，保持现状。
+# ---- 判据为什么是"网络身份"而不是连通性（2026-11-08 实测）----
+# 校园与热点下 api/models.opencode.ai **都能直连成功**（两域名同时解析到
+# 104.20.32.17 与 172.66.173.149，撞上哪个纯看运气），"通/不通"根本区分不了，
+# 反而会把校园网误判成"不需要代理"。所以按默认路由网卡的连接名（SSID）判定。
 #
-# 环境变量只对新进程生效，而真正发请求的是常驻的 `opencode serve --service`（环境在启动
-# 那一刻定格）。所以状态一变就调用 `opencode service restart`，让它带着新环境重建——
-# 不需要用户重开终端。代价是会中断当前正在跑的 opencode 会话，这是切换网络的必然结果。
+# 用法：
+#   .\scripts\Set-OpencodeProxy.ps1 -Action AutoDetect   # 按 SSID 自动决定（守护调它）
+#   .\scripts\Set-OpencodeProxy.ps1 -Action On / Off     # 手动强制 隧道 / 直连
+#   .\scripts\Set-OpencodeProxy.ps1 -Action Status -Probe
+#   .\scripts\Set-OpencodeProxy.ps1 -Action Clear        # 逃生口：清掉代理变量，彻底不经过 shim
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = Split-Path $PSScriptRoot -Parent
 
-# .env：已有环境变量优先（与 Main.ps1 的优先级一致）
+# .env：已有环境变量优先（与 Main.ps1 一致）
 $envFile = Join-Path $ProjectRoot '.env'
 if (Test-Path $envFile) {
   Get-Content $envFile -Encoding UTF8 | ForEach-Object {
@@ -60,70 +60,76 @@ if (Test-Path $envFile) {
   }
 }
 
-if ($Port -le 0) {
-  # 默认用 10808（v2rayN 的主监听端口）。依据：v2rayN 生成的 inbound 全是 mixed
-  # （同时支持 SOCKS 与 HTTP），所以无论当前选的是 CFST-AUTO-mux 还是任意普通节点，
-  # 10808 都在、都能当 HTTP 代理用。10809（CFST_LOCAL_HTTP_PORT）只是备用入口。
-  $Port = 10808
-  $p = 0
-  if ([int]::TryParse($env:CFST_OPENCODE_PROXY_PORT, [ref]$p) -and $p -gt 0) { $Port = $p }
-}
+# ---- 配置 ----
+$ShimPort = 10815
+$p = 0
+if ([int]::TryParse($env:CFST_PROXY_SHIM_PORT, [ref]$p) -and $p -gt 0) { $ShimPort = $p }
+$TunnelPort = 10808
+$t = 0
+if ([int]::TryParse($env:CFST_TUNNEL_PORT, [ref]$t) -and $t -gt 0) { $TunnelPort = $t }
 
-$proxyUrl = "http://127.0.0.1:$Port"
-# localhost / 内网段不能走代理，否则 opencode 自己的内部 API、本地开发服务全被带偏
-$noProxy = '127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8'
-$keys = @('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy', 'ALL_PROXY', 'NO_PROXY', 'no_proxy')
+$ModeFile  = Join-Path $ProjectRoot 'data\proxy_mode'
+$proxyUrl  = "http://127.0.0.1:$ShimPort"
+# localhost / 内网段必须排除：opencode 客户端要访问它自己起的 localhost API，
+# 被代理掉表现为"模型列表 0 条"（踩过）。
+$noProxy   = '127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8'
+$envKeys   = @('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy', 'NO_PROXY', 'no_proxy', 'ALL_PROXY')
 
-# 校园网 SSID 名单（逗号分隔，忽略大小写）。默认只有 ZJPU-WLAN。
 $campusSsids = @('ZJPU-WLAN')
 if (-not [string]::IsNullOrWhiteSpace($env:CFST_OPENCODE_CAMPUS_SSID)) {
   $campusSsids = @($env:CFST_OPENCODE_CAMPUS_SSID.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 }
 if ($campusSsids.Count -eq 0) { $campusSsids = @('ZJPU-WLAN') }
-
-# 状态变化后是否自动重启 opencode 后台服务（CFST_PROXY_WATCH_RESTART=0 可关）
 $restartEnabled = ($env:CFST_PROXY_WATCH_RESTART -ne '0')
 
 # ---------------------------------------------------------------------------
-# 网络身份：优先取 WLAN 的连接名（= SSID），其次取默认路由所在网卡
+# 网络身份（与 Watch-OpencodeProxy.ps1 保持一致）
 # ---------------------------------------------------------------------------
 function Get-NetworkName {
   try {
     $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)
     if ($profiles.Count -eq 0) { return $null }
-
     $wlan = $profiles | Where-Object { $_.InterfaceAlias -match '^(WLAN|Wi-?Fi)' } | Select-Object -First 1
-    if ($wlan) {
-      return [pscustomobject]@{ Name = $wlan.Name; Alias = $wlan.InterfaceAlias; Kind = 'wlan' }
-    }
-
+    if ($wlan) { return [pscustomobject]@{ Name = $wlan.Name; Alias = $wlan.InterfaceAlias; Kind = 'wlan' } }
     $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
              Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
     if ($route) {
-      $p = $profiles | Where-Object { $_.InterfaceIndex -eq $route.ifIndex } | Select-Object -First 1
-      if ($p) { return [pscustomobject]@{ Name = $p.Name; Alias = $p.InterfaceAlias; Kind = 'default-route' } }
+      $pr = $profiles | Where-Object { $_.InterfaceIndex -eq $route.ifIndex } | Select-Object -First 1
+      if ($pr) { return [pscustomobject]@{ Name = $pr.Name; Alias = $pr.InterfaceAlias; Kind = 'default-route' } }
     }
-
-    $p2 = $profiles | Where-Object { $_.Name -notmatch 'vEthernet|VMware|Loopback|VPN' } | Select-Object -First 1
-    if ($p2) { return [pscustomobject]@{ Name = $p2.Name; Alias = $p2.InterfaceAlias; Kind = 'fallback' } }
+    $pr2 = $profiles | Where-Object { $_.Name -notmatch 'vEthernet|VMware|Loopback|VPN' } | Select-Object -First 1
+    if ($pr2) { return [pscustomobject]@{ Name = $pr2.Name; Alias = $pr2.InterfaceAlias; Kind = 'fallback' } }
     return $null
   } catch { return $null }
 }
 
 function Test-CampusNetwork([string]$Name) {
   if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
-  foreach ($s in $campusSsids) {
-    if ($Name -ieq $s) { return $true }
-  }
+  foreach ($s in $campusSsids) { if ($Name -ieq $s) { return $true } }
   return $false
 }
 
 # ---------------------------------------------------------------------------
-# 读写用户级环境变量：**不能用 [Environment]::SetEnvironmentVariable**
-# 实测（2026-11-08）：它每次都会广播 WM_SETTINGCHANGE，本机有挂起的窗口时单次调用要
-# 18.3 秒，连写 7 个变量直接把脚本挂死（AutoDetect 卡在 90s 超时、残留进程不退）。
-# 改成直接写 HKCU\Environment + 自己广播（100ms 超时 + SMTO_ABORTIFHUNG 跳过挂起窗口），
-# 实测注册表写入 13ms、整套 < 50ms。
+# 模式文件：唯一的切换开关
+# ---------------------------------------------------------------------------
+function Read-Mode {
+  try {
+    $m = ([System.IO.File]::ReadAllText($ModeFile)).Trim().ToLower()
+    if ($m -eq 'proxy' -or $m -eq 'direct') { return $m }
+  } catch { }
+  return 'direct'
+}
+
+function Write-Mode([string]$Mode) {
+  if ($Mode -ne 'proxy' -and $Mode -ne 'direct') { throw "非法模式: $Mode" }
+  $dir = Split-Path $ModeFile -Parent
+  if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+  # 无 BOM（shim 用 Python 读，带 BOM 会让 'proxy' 变成 'proxy' 匹配失败）
+  [System.IO.File]::WriteAllText($ModeFile, $Mode + "`n", (New-Object System.Text.UTF8Encoding $false))
+}
+
+# ---------------------------------------------------------------------------
+# 用户级环境变量：只在首次迁移时动，且绕开 SetEnvironmentVariable 的广播挂起
 # ---------------------------------------------------------------------------
 function Get-UserEnv([string]$Name) {
   try {
@@ -141,7 +147,6 @@ function Set-UserEnv([string]$Name, [string]$Value) {
   } finally { $key.Close() }
 }
 
-$script:envBroadcastReady = $false
 function Send-EnvBroadcast {
   if (-not ('CFST.EnvBroadcast' -as [type])) {
     try {
@@ -159,73 +164,92 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
   } catch { }
 }
 
-# 当前状态：以用户级 HTTPS_PROXY 为准。
-# 'Mixed' = HTTPS_PROXY 已空但还残留 NO_PROXY / ALL_PROXY 之类的脏状态（早期版本留下的），
-# 也要当成"不一致"处理掉，否则清理永远跑不到。
-function Get-ProxyState {
-  $v = Get-UserEnv 'HTTPS_PROXY'
-  if ([string]::IsNullOrWhiteSpace($v)) {
-    foreach ($k in @('HTTP_PROXY', 'https_proxy', 'http_proxy', 'ALL_PROXY', 'NO_PROXY', 'no_proxy')) {
-      if (-not [string]::IsNullOrWhiteSpace((Get-UserEnv $k))) { return 'Mixed' }
-    }
-    return 'Direct'
-  }
-  return 'Proxy'
-}
+# 让 HTTPS_PROXY 指向 shim；已经是这个值就什么都不做（幂等）。
+# 返回 $true 表示"这次真的改了"，调用方据此决定是否重启一次后台服务。
+function Ensure-ProxyEnv {
+  $cur = Get-UserEnv 'HTTPS_PROXY'
+  if ($cur -eq $proxyUrl) { return $false }
 
-function Test-ProxyPort {
-  try {
-    return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-  } catch { return $false }
-}
-
-function Set-ProxyOn {
   Set-UserEnv 'HTTPS_PROXY' $proxyUrl
-  Set-UserEnv 'HTTP_PROXY' $proxyUrl
+  Set-UserEnv 'HTTP_PROXY'  $proxyUrl
   Set-UserEnv 'https_proxy' $proxyUrl
-  Set-UserEnv 'http_proxy' $proxyUrl
-  Set-UserEnv 'NO_PROXY' $noProxy
-  Set-UserEnv 'no_proxy' $noProxy
-  # ALL_PROXY 不设：Bun 不支持 SOCKS，设了只会让内部请求报 UnsupportedProxyProtocol
-  Set-UserEnv 'ALL_PROXY' $null
+  Set-UserEnv 'http_proxy'  $proxyUrl
+  Set-UserEnv 'NO_PROXY'    $noProxy
+  Set-UserEnv 'no_proxy'    $noProxy
+  Set-UserEnv 'ALL_PROXY'   $null     # Bun 不支持 SOCKS，设了只会 UnsupportedProxyProtocol
   Send-EnvBroadcast
 
-  # 本进程也设一份：随后拉起的 opencode 后台服务会继承它，不必等用户重开终端
   $env:HTTPS_PROXY = $proxyUrl
-  $env:HTTP_PROXY = $proxyUrl
+  $env:HTTP_PROXY  = $proxyUrl
   $env:https_proxy = $proxyUrl
-  $env:http_proxy = $proxyUrl
-  $env:NO_PROXY = $noProxy
-  $env:no_proxy = $noProxy
-  Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue
+  $env:http_proxy  = $proxyUrl
+  $env:NO_PROXY    = $noProxy
+  $env:no_proxy    = $noProxy
+  Remove-Item 'Env:ALL_PROXY' -ErrorAction SilentlyContinue
+  return $true
 }
 
-function Set-ProxyOff {
-  foreach ($k in $keys) { Set-UserEnv $k $null }
+function Clear-ProxyEnv {
+  foreach ($k in $envKeys) { Set-UserEnv $k $null }
   Send-EnvBroadcast
-  foreach ($k in $keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+  foreach ($k in $envKeys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
 }
 
-function Get-OpencodeExe {
-  $proc = Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" -ErrorAction SilentlyContinue |
-          Where-Object { $_.CommandLine -match 'serve' } | Select-Object -First 1
-  if ($proc -and $proc.ExecutablePath) { return $proc.ExecutablePath }
-  $cmd = Get-Command 'opencode.exe' -ErrorAction SilentlyContinue
-  if ($cmd) { return $cmd.Source }
-  return $null
+# ---------------------------------------------------------------------------
+# shim 进程与端口
+# ---------------------------------------------------------------------------
+function Test-PortListening([int]$Port) {
+  try { return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) }
+  catch { return $false }
 }
 
-function Get-OpencodeServicePid {
-  $p = Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" -ErrorAction SilentlyContinue |
-       Where-Object { $_.CommandLine -match 'serve' } | Select-Object -First 1
-  if ($p) { return [int]$p.ProcessId }
+function Get-ShimPid {
+  $pat = 'Proxy-' + 'Shim.py'
+  $ps = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+          Where-Object { $_.CommandLine -like "*$pat*" -and $_.ProcessId -ne $PID })
+  if ($ps.Count -gt 0) { return [int]$ps[0].ProcessId }
   return 0
 }
 
-# 用**分离**方式拉起重启：万一当前 opencode 会话被这次重启打断，子进程也不会跟着死。
-# 启动后轮询 pid 变化（最多 20 秒），确认服务真的回来了——只"发出命令"不算成功。
+function Start-Shim {
+  $py = (Get-Command python -ErrorAction SilentlyContinue).Source
+  if (-not $py) { return $false }
+  $shimPy = Join-Path $PSScriptRoot 'Proxy-Shim.py'
+  if (-not (Test-Path $shimPy)) { return $false }
+  $old = $env:CFST_PROXY_SHIM_PORT
+  try {
+    # 显式把端口传下去：计划任务/启动目录的会话里未必有 .env 环境变量
+    $env:CFST_PROXY_SHIM_PORT = "$ShimPort"
+    Start-Process -FilePath $py -ArgumentList @('-u', $shimPy) -WindowStyle Hidden | Out-Null
+  } catch { return $false }
+  finally {
+    if ($null -eq $old) { Remove-Item 'Env:CFST_PROXY_SHIM_PORT' -ErrorAction SilentlyContinue }
+    else { $env:CFST_PROXY_SHIM_PORT = $old }
+  }
+  for ($i = 0; $i -lt 10; $i++) {
+    Start-Sleep -Milliseconds 500
+    if (Test-PortListening $ShimPort) { return $true }
+  }
+  return (Test-PortListening $ShimPort)
+}
+
+# ---------------------------------------------------------------------------
+# opencode 后台服务（只在环境变量真的变了时重启一次）
+# ---------------------------------------------------------------------------
+function Get-OpencodeServicePid {
+  $svc = @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" -ErrorAction SilentlyContinue |
+           Where-Object { $_.CommandLine -match 'serve' })
+  if ($svc.Count -gt 0) { return [int]$svc[0].ProcessId }
+  return 0
+}
+
 function Restart-OpencodeService {
-  $exe = Get-OpencodeExe
+  $exe = (Get-Command 'opencode.exe' -ErrorAction SilentlyContinue).Source
+  if (-not $exe) {
+    $svc = Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" -ErrorAction SilentlyContinue |
+           Where-Object { $_.CommandLine -match 'serve' } | Select-Object -First 1
+    if ($svc -and $svc.ExecutablePath) { $exe = $svc.ExecutablePath }
+  }
   if (-not $exe) { return 'skip（找不到 opencode.exe）' }
 
   $oldPid = Get-OpencodeServicePid
@@ -240,115 +264,144 @@ function Restart-OpencodeService {
       return ("ok（pid {0} → {1}）" -f $(if ($oldPid -gt 0) { $oldPid } else { '未运行' }), $newPid)
     }
   }
-  return 'warn（20 秒内没等到服务重建，下次网络变化会再试）'
+  return 'warn（20 秒内没等到服务重建）'
 }
 
-function Show-Current {
-  foreach ($k in $keys) {
-    $v = Get-UserEnv $k
-    Write-Host ("  {0,-12} = {1}" -f $k, $(if ($v) { $v } else { '(未设置)' }))
-  }
-}
-
+# ---------------------------------------------------------------------------
+# 动作
+# ---------------------------------------------------------------------------
 switch ($Action) {
+
   'On' {
-    Set-ProxyOn
-    Write-Host "[OK] 已启用：opencode 等认环境变量的程序会走 $proxyUrl"
-    Write-Host "     NO_PROXY = $noProxy"
-    if (-not (Test-ProxyPort)) {
-      Write-Host "[WARN] 本地 $Port 没在监听：先在 v2rayN 里更新一次订阅（让新的 http 入口生效），再选中 CFST-AUTO-mux"
+    if (-not (Start-Shim)) { Write-Host '[FAIL] Proxy-Shim 起不来（检查 python / scripts\Proxy-Shim.py）'; exit 1 }
+    Write-Mode 'proxy'
+    Write-Host "[OK] 模式 = proxy：HTTPS_PROXY=$proxyUrl 的流量走隧道（127.0.0.1:$TunnelPort）"
+    if (-not (Test-PortListening $TunnelPort)) {
+      Write-Host "[WARN] v2rayN 的 $TunnelPort 没在监听，shim 会自动降级直连（日志 data\shim_proxy.log 的 [FALLBACK]）"
     }
-    if ($NoRestart -or -not $restartEnabled) {
-      Write-Host '[NEXT] 已跳过重启：需手动重开终端 / 重启 opencode 后台服务才生效'
+    if (Ensure-ProxyEnv) {
+      Write-Host "[RUN] HTTPS_PROXY 已迁移到 shim（$proxyUrl）"
+      if ($NoRestart -or -not $restartEnabled) {
+        Write-Host '[NEXT] 已跳过重启：需手动重启 opencode 后台服务才生效'
+      } else {
+        Write-Host ("[RESTART] opencode 后台服务：{0}" -f (Restart-OpencodeService))
+      }
     } else {
-      Write-Host ("[RESTART] opencode 后台服务：{0}（新服务会带上新环境，无需重开终端）" -f (Restart-OpencodeService))
+      Write-Host '[OK] 环境变量已指向 shim，无需重启'
     }
   }
+
   'Off' {
-    Set-ProxyOff
-    Write-Host '[OK] 已清除用户级代理变量（opencode 恢复直连，校园网下仍会被拦）'
+    if (-not (Start-Shim)) { Write-Host '[FAIL] Proxy-Shim 起不来'; exit 1 }
+    Write-Mode 'direct'
+    Write-Host '[OK] 模式 = direct：shim 直连目标站，不走隧道（HTTPS_PROXY 保持不变）'
+    Write-Host "     要彻底不经过 shim：.\scripts\Set-OpencodeProxy.ps1 -Action Clear"
+  }
+
+  'Clear' {
+    Write-Mode 'direct'
+    Clear-ProxyEnv
+    Write-Host '[OK] 已清除用户级代理变量（彻底绕过 shim；下次 AutoDetect 会重新迁移）'
     if ($NoRestart -or -not $restartEnabled) {
-      Write-Host '[NEXT] 已跳过重启：需手动重开终端 / 重启 opencode 后台服务才生效'
+      Write-Host '[NEXT] 已跳过重启：需手动重启 opencode 后台服务才生效'
     } else {
-      Write-Host ("[RESTART] opencode 后台服务：{0}（新服务会带上新环境，无需重开终端）" -f (Restart-OpencodeService))
+      Write-Host ("[RESTART] opencode 后台服务：{0}" -f (Restart-OpencodeService))
     }
   }
+
   'AutoDetect' {
     $net = Get-NetworkName
     if (-not $net) {
       Write-Host '[SKIP] 读不到当前网络身份（有线/隐藏网络？），保持现状不改'
       exit 0
     }
+    $wantMode = if (Test-CampusNetwork $net.Name) { 'proxy' } else { 'direct' }
+    $curMode  = Read-Mode
+    Write-Host ("[NET] {0}（{1}，判据 {2}）→ 模式={3}，当前={4}" -f $net.Name, $net.Alias, $net.Kind, $wantMode, $curMode)
+    Write-Host ("      校园名单：{0}" -f ($campusSsids -join ', '))
 
-    $target = 'Direct'
-    if (Test-CampusNetwork $net.Name) { $target = 'Proxy' }
-    $current = Get-ProxyState
+    # shim 必须活着，否则 HTTPS_PROXY 指向它就是自杀
+    if (-not (Test-PortListening $ShimPort) -and -not (Start-Shim)) {
+      Write-Host "[FAIL] 判定为 $wantMode，但 Proxy-Shim 起不来；不改动环境变量"
+      exit 2
+    }
 
-    Write-Host ("[NET] {0}（{1}）→ 判定 {2}，当前 {3}" -f $net.Name, $net.Alias, $target, $current)
-    Write-Host ("     校园名单：{0}" -f ($campusSsids -join ', '))
+    $changed = $false
+    if ($wantMode -ne $curMode) { Write-Mode $wantMode; $changed = $true; Write-Host "[RUN] proxy_mode = $wantMode" }
 
-    if ($target -eq $current) {
-      Write-Host '[OK] 状态一致，无需变更（幂等，不写变量、不重启）'
+    # 只有首次（或值不对）才动环境变量；动了就要重启一次服务
+    $envChanged = Ensure-ProxyEnv
+
+    if (-not $changed -and -not $envChanged) {
+      Write-Host '[OK] 状态一致，无需变更（幂等，不写文件、不重启）'
       exit 0
     }
-
-    if ($target -eq 'Proxy') {
-      if (-not (Test-ProxyPort)) {
-        # 写死一个连不通的代理会把 opencode 彻底打死，宁可先不动，等 v2rayN 起来再重试
-        Write-Host "[WAIT] 判定走隧道，但本地 $Port 未监听（v2rayN 内核没起？），暂不改动，稍后重试"
-        exit 2
+    if ($envChanged) {
+      Write-Host "[RUN] HTTPS_PROXY 已指向 shim：$proxyUrl"
+      if ($NoRestart -or -not $restartEnabled) {
+        Write-Host '[NEXT] 已跳过重启：需手动重启 opencode 后台服务才生效'
+      } else {
+        Write-Host ("[RESTART] opencode 后台服务：{0}" -f (Restart-OpencodeService))
       }
-      Set-ProxyOn
-      Write-Host "[RUN] 已启用代理 → $proxyUrl"
-    } else {
-      Set-ProxyOff
-      Write-Host '[RUN] 已切换为直连（清除代理变量）'
-    }
-
-    if ($NoRestart -or -not $restartEnabled) {
-      Write-Host '[NEXT] 已跳过重启：需手动重开终端 / 重启 opencode 后台服务才生效'
-    } else {
-      Write-Host ("[RESTART] opencode 后台服务：{0}（新服务会带上新环境，无需重开终端）" -f (Restart-OpencodeService))
+    } elseif ($changed) {
+      Write-Host '[OK] 只改了模式文件，shim 逐条连接生效（无需重启任何进程）'
     }
     exit 0
   }
+
   'Status' {
     $net = Get-NetworkName
     Write-Host '=== 网络身份 ==='
     if ($net) {
-      $target = 'Direct'
-      if (Test-CampusNetwork $net.Name) { $target = 'Proxy' }
+      $want = if (Test-CampusNetwork $net.Name) { 'proxy' } else { 'direct' }
       Write-Host ("  当前网络 : {0}（{1}，判据 {2}）" -f $net.Name, $net.Alias, $net.Kind)
       Write-Host ("  校园名单 : {0}" -f ($campusSsids -join ', '))
-      Write-Host ("  判定     : {0}" -f $target)
+      Write-Host ("  应为模式 : {0}" -f $want)
     } else {
       Write-Host '  当前网络 : 读不到（有线/隐藏网络）'
     }
 
-    Write-Host '=== 用户级环境变量 ==='
-    Show-Current
+    Write-Host '=== 切换状态 ==='
+    Write-Host ("  data\proxy_mode : {0}" -f (Read-Mode))
+    Write-Host ("  期望 HTTPS_PROXY : {0}" -f $proxyUrl)
+    $hkcu = Get-UserEnv 'HTTPS_PROXY'
+    $mark = if ([string]::IsNullOrWhiteSpace($hkcu)) { '未设置（还没迁移到 shim）' }
+            elseif ($hkcu -eq $proxyUrl) { 'OK（指向 shim）' }
+            else { "不一致（仍指向 $hkcu）<== 需要跑一次 AutoDetect" }
+    Write-Host ("  HKCU HTTPS_PROXY  : {0}" -f $mark)
+    Write-Host ("  HKCU NO_PROXY     : {0}" -f $(if (Get-UserEnv 'NO_PROXY') { Get-UserEnv 'NO_PROXY' } else { '(未设置)' }))
 
     Write-Host '=== 运行状态 ==='
-    Write-Host ("  本地 http 入口 $Port : " + $(if (Test-ProxyPort) { '监听中' } else { '未监听（需在 v2rayN 更新订阅）' }))
-    $svc = @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'serve' })
+    $shimPid = Get-ShimPid
+    $shimUp  = Test-PortListening $ShimPort
+    Write-Host ("  Proxy-Shim : 端口 {0} {1}  pid={2}" -f $ShimPort, $(if ($shimUp) { '监听中' } else { '未监听' }), $(if ($shimPid) { $shimPid } else { '-' }))
+    Write-Host ("  隧道 10808 : " + $(if (Test-PortListening $TunnelPort) { '监听中' } else { '未监听（shim 会降级直连）' }))
+    $svc = @(Get-CimInstance Win32_Process -Filter "Name='opencode.exe'" -ErrorAction SilentlyContinue |
+             Where-Object { $_.CommandLine -match 'serve' })
     if ($svc.Count) {
-      Write-Host ("  opencode 后台 : pid=" + ($svc | ForEach-Object { $_.ProcessId }) + " 启动于 " + $svc[0].CreationDate.ToString('HH:mm') + " —— 环境在启动时定格")
+      Write-Host ("  opencode 后台 : pid={0} 启动于 {1}" -f $svc[0].ProcessId, $svc[0].CreationDate.ToString('HH:mm'))
+      # 实况判据：serve 进程有没有在用 shim
+      $viaShim = @(Get-NetTCPConnection -OwningProcess $svc[0].ProcessId -RemotePort $ShimPort -ErrorAction SilentlyContinue)
+      $viaOld  = @(Get-NetTCPConnection -OwningProcess $svc[0].ProcessId -RemotePort $TunnelPort -ErrorAction SilentlyContinue)
+      Write-Host ("                连 shim={0} 条，直连隧道={1} 条（>0 说明它环境里还是旧端口）" -f $viaShim.Count, $viaOld.Count)
     } else {
       Write-Host '  opencode 后台 : 未运行'
     }
+    $wpat = 'Watch-Opencode' + 'Proxy.ps1'
     $watch = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
-               Where-Object { $_.CommandLine -match 'Watch-OpencodeProxy' -and $_.ProcessId -ne $PID })
-    if ($watch.Count) {
-      Write-Host ("  守护进程     : 运行中 pid=" + ($watch | ForEach-Object { $_.ProcessId }))
-    } else {
-      Write-Host '  守护进程     : 未运行（启动 Start-ProxyWatch.vbs 或开机自启）'
-    }
+               Where-Object { $_.CommandLine -like "*$wpat*" -and $_.ProcessId -ne $PID })
+    Write-Host ("  代理守护     : " + $(if ($watch.Count) { '运行中 pid=' + ($watch | ForEach-Object { $_.ProcessId }) } else { '未运行（Start-ProxyWatch.vbs）' }))
 
     if ($Probe) {
-      Write-Host '=== 实探测（经 http 入口）==='
+      Write-Host '=== 实探测（经 shim）==='
+      $viaShim = Test-PortListening $ShimPort
       foreach ($u in @('https://api.opencode.ai/v1/session', 'https://models.opencode.ai/api.json', 'https://www.bilibili.com')) {
-        $r = & curl.exe -s -o NUL -w '%{http_code}/%{time_total}s' --max-time 25 -x $proxyUrl $u 2>$null
-        Write-Host ("  {0} -> {1}" -f $u, $r)
+        if ($viaShim) {
+          $r = & curl.exe -s -o NUL -w '%{http_code}/%{time_total}s' --max-time 25 -x $proxyUrl $u 2>$null
+        } else {
+          $r = '(shim 未监听，跳过)'
+        }
+        Write-Host ("  {0,-38} -> {1}" -f $u, $r)
       }
     }
   }
