@@ -1,8 +1,9 @@
 ﻿param(
-  [ValidateSet('On', 'Off', 'Status')]
+  [ValidateSet('On', 'Off', 'Status', 'AutoDetect')]
   [string]$Action = 'Status',
   [int]$Port = 0,
-  [switch]$Probe
+  [switch]$Probe,
+  [string[]]$DetectUrls = @()  # 探测目标数组（空=用默认）
 )
 
 # ============================================================================
@@ -23,6 +24,9 @@
 # 只在"用户环境变量"层面开关，不动系统级、不写注册表以外的地方，随时可 Off 还原。
 # 注意：环境变量只对新启动的进程生效。opencode 的后台服务（opencode serve --service）
 # 是常驻的，改完要重开终端 / 让服务重建，否则仍旧拿着旧环境。脚本会在 Status 里提醒。
+#
+# AutoDetect（2026-11-08 新增）：自动探测当前网络是否封锁 opencode 端点。校园网超时→开代理，
+# 手机流量/其他可达网络→不开。每次新终端跑一次就能自适应切换，无需手动 On/Off。
 # ============================================================================
 
 $ErrorActionPreference = 'Stop'
@@ -51,6 +55,24 @@ if ($Port -le 0) {
 }
 
 $proxyUrl = "http://127.0.0.1:$Port"
+# 探测目标列表：用来判断"当前网络是否封锁 opencode 端点"。
+# 策略：同时探测多个端点，**只要任何一个超时就算校园网/被封锁**。
+#   models.opencode.ai → 解析到 172.67.x（毒瘤段），校园网必死，手机流量通
+#   api.opencode.ai    → 同上有毒瘤 IP + 正常 IP 轮询，但超时也说明有问题
+# 用户可覆盖 CFST_OPENCODE_DETECT_URLS（; 分隔的 URL 列表）。
+if ($DetectUrls.Count -eq 0) {
+  $duStr = $env:CFST_OPENCODE_DETECT_URLS
+  if (-not [string]::IsNullOrWhiteSpace($duStr)) {
+    $DetectUrls = @($duStr.Split(';') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  } else {
+    # 默认两个：一个只含毒瘤 IP、一个可能被轮询
+    $DetectUrls = @(
+      'https://models.opencode.ai/api.json',
+      'https://api.opencode.ai/v1/session'
+    )
+  }
+}
+$DetectTimeout = 8  # 每个端点最长等 8s（校园网的死连接通常 5s 内就报 timeout）
 # localhost / 内网段不能走代理，否则 opencode 自己的内部 API、本地开发服务全被带偏
 $noProxy = '127.0.0.1,localhost,::1,192.168.0.0/16,10.0.0.0/8'
 $keys = @('HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy', 'ALL_PROXY', 'NO_PROXY', 'no_proxy')
@@ -84,6 +106,67 @@ switch ($Action) {
     foreach ($k in $keys) { [Environment]::SetEnvironmentVariable($k, $null, 'User') }
     Write-Host '[OK] 已清除用户级代理变量（opencode 恢复直连，校园网下仍会被拦）'
     Write-Host '[NEXT] 同样需要重开终端 / 重启 opencode 后台服务才生效'
+  }
+  'AutoDetect' {
+    # ========================================================================
+    # 自动探测当前网络是否封锁 opencode 端点。
+    # 原理：curl 直连一组端点（超时 $DetectTimeout 秒），**任一超时就算校园网**。
+    #   models.opencode.ai → 解析到 172.67.x（毒瘤段），校园网必死
+    #   api.opencode.ai    → 同上有毒瘤 IP + 正常 IP 轮询
+    #   手机流量 / 其他未封锁网络 → 全通 → 不需要代理
+    #
+    # 每次新终端跑一次就能自适应切换，切网络也不用管。
+    # ========================================================================
+    Write-Host "=== 探测 $($DetectUrls.Count) 个端点（每端超时 ${DetectTimeout}s）==="
+    $anyTimedOut = $false
+    foreach ($url in $DetectUrls) {
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      try {
+        $r = & curl.exe -s -o NUL -w '%{http_code}' --max-time $DetectTimeout -m $DetectTimeout $url 2>$null
+        $elapsed = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+        if ($r -match '^\d+$') {
+          Write-Host "  OK  $url -> HTTP $r / ${elapsed}s"
+        } else {
+          # curl 没返回 HTTP 码 = 连接失败/超时
+          Write-Host "  FAIL $url -> no response / timeout (${elapsed}s)"
+          $anyTimedOut = $true
+        }
+      } catch {
+        Write-Host "  FAIL $url -> $_"
+        $anyTimedOut = $true
+      }
+    }
+
+    if (-not $anyTimedOut) {
+      Write-Host "`n[OK] 所有端点直连成功，当前网络不需要代理"
+      # 如果环境变量里还设着代理就清掉
+      $currentProxy = [Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'User')
+      if ($currentProxy) {
+        foreach ($k in $keys) { [Environment]::SetEnvironmentVariable($k, $null, 'User') }
+        Write-Host '[INFO] 已清理残留的代理变量（此网络不再需要）'
+        Write-Host '[NEXT] 新终端会自动生效；已启动的 opencode 后台需退出重开'
+      } else {
+        Write-Host '     无需操作（已经是直连状态）'
+      }
+    } else {
+      Write-Host "`n[WARN] 有端点被拦截——可能是校园网，建议启用代理走隧道"
+      # 确认本地代理端口在监听
+      $portOk = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+      if (-not $portOk) {
+        Write-Host "[WARN] 本地 $Port 没在监听：请先确保 v2rayN 内核已起并选中 CFST-AUTO-mux（或任意节点都支持 mixed）"
+        return
+      }
+      Write-Host "[RUN] 打开代理 → $proxyUrl"
+      [Environment]::SetEnvironmentVariable('HTTPS_PROXY', $proxyUrl, 'User')
+      [Environment]::SetEnvironmentVariable('HTTP_PROXY', $proxyUrl, 'User')
+      [Environment]::SetEnvironmentVariable('https_proxy', $proxyUrl, 'User')
+      [Environment]::SetEnvironmentVariable('http_proxy', $proxyUrl, 'User')
+      [Environment]::SetEnvironmentVariable('NO_PROXY', $noProxy, 'User')
+      [Environment]::SetEnvironmentVariable('no_proxy', $noProxy, 'User')
+      [Environment]::SetEnvironmentVariable('ALL_PROXY', $null, 'User')
+      Write-Host '[NEXT] 环境变量只对新进程生效。请重开终端；opencode 的常驻后台服务需要退出重开'
+      Write-Host '       （每次新终端运行一次 AutoDetect 就会重新判断，切网络不用再手动 On/Off）'
+    }
   }
   'Status' {
     Write-Host '=== 用户级环境变量 ==='
