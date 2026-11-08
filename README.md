@@ -22,7 +22,8 @@ CFST/
 │   ├── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt）
 │   ├── Check-Node-Life.ps1  # 存活台账（纯 TCP，看不见软封锁）
 │   ├── Keep-Mux-Alive.ps1   # mux 心跳保活：把 30 条会话一直吊住，每个 IP 只握 1 次手
-│   └── Set-OpencodeProxy.ps1 # 开关 opencode 走隧道（用户级 HTTPS_PROXY/NO_PROXY）
+│   ├── Set-OpencodeProxy.ps1 # 开关 opencode 走隧道（用户级 HTTPS_PROXY/NO_PROXY，按网络身份自动判断）
+│   └── Watch-OpencodeProxy.ps1 # 常驻守护：网络一变就重新判断开/关代理（全自动）
 ├── data/               # 运行产物（不入库）
 └── temp/               # 临时文件（不入库）
 ```
@@ -55,6 +56,10 @@ Copy-Item .env.example .env
 | `CFST_RAW_LINKS` | 手动维护的节点原始链接（`vmess://`、`vless://` 等，`;` 分隔多条），原样合入订阅；协议头校验，内容透传 | `vless://...` |
 | `CFST_LOCAL_HTTP_PORT` | mux 配置里额外的 **HTTP 代理入口**端口（0=关闭）。主入口 10808 已经是 mixed（SOCKS+HTTP 同端口），这个是备用口 | `10809` |
 | `CFST_OPENCODE_PROXY_PORT` | `Set-OpencodeProxy.ps1` 写进 `HTTPS_PROXY` 的端口。默认 10808（v2rayN 主监听口，mixed，换任意节点都在） | `10808` |
+| `CFST_OPENCODE_CAMPUS_SSID` | 校园网 SSID 名单（逗号分隔、忽略大小写）。**命中就走隧道，其余直连**——判据是网络身份，不是连通性 | `ZJPU-WLAN` |
+| `CFST_PROXY_WATCH` | `1` 启用常驻守护（`Start-ProxyWatch.vbs`，已挂启动目录），`0` 关闭 | `1` |
+| `CFST_PROXY_WATCH_INTERVAL` | 守护轮询间隔（秒）：网络名一变就重新判断 | `10` |
+| `CFST_PROXY_WATCH_RESTART` | `1` 网络切换后自动 `opencode service restart` 让新环境立刻生效（会中断当时的 opencode 会话），`0` 只改变量 | `1` |
 | `CFST_KEEPALIVE` | `1` 启用 mux 心跳保活（默认），`0` 关闭 | `1` |
 | `CFST_KEEPALIVE_INTERVAL` | 轮间空档（秒）= 一轮跑完后再等多久。一轮实测 1.5~5 秒，所以这里不是周期；**必须小于 mux 会话空闲窗口（实测约 9 秒）** | `3` |
 | `CFST_KEEPALIVE_CONCURRENCY` | 每轮并发请求数 = 要保活的 mux 会话数，**必须等于节点数**（少了热点集合会随轮次漂移，等于没保活） | `30` |
@@ -323,21 +328,24 @@ Get-Content data\mux_health.log -Tail 20
 **让 opencode 在校园网里可用（同一个根因）**：校园网拦 `api.opencode.ai` / `models.opencode.ai` 的理由和拦 CF 优选 IP 完全一样——它们解析到 `172.66.173.149`、`172.67.x`，正是毒瘤段名单里那些地址。症状是 opencode 每 5 分钟报一次 `Failed to fetch models.dev`（10 秒超时）、模型全挂。解法是让它复用本项目的隧道：
 
 ```powershell
-# 1) 代理指向 127.0.0.1:10808 —— v2rayN 的主监听端口，本身就是 mixed（SOCKS+HTTP 同端口），
-#    Gen-Sub 生成的 mux 配置也把 10808 写成 mixed，所以**选 mux 配置、选任意普通节点都在**
-# 2) 打开开关（写用户级 HTTPS_PROXY / NO_PROXY）
-.\scripts\Set-OpencodeProxy.ps1 -Action On
+# 推荐：什么都不用管 —— 常驻守护（Start-ProxyWatch.vbs，已挂启动目录）每 10 秒看一眼
+# 当前网络，校园网自动开代理、切到手机流量自动关。也可以手动跑一次同样的判断：
+.\scripts\Set-OpencodeProxy.ps1 -Action AutoDetect
 
-# 3) 看状态 + 实探测（会提示常驻后台服务的启动时间）
+# 看状态（当前网络名 + 判定 + 变量 + 端口 + 后台服务 + 守护进程）
 .\scripts\Set-OpencodeProxy.ps1 -Action Status -Probe
 
-# 想还原
+# 强制开 / 强制关（逃生口）
+.\scripts\Set-OpencodeProxy.ps1 -Action On
 .\scripts\Set-OpencodeProxy.ps1 -Action Off
 ```
 
+- **判据是网络身份，不是连通性测试**（2026-11-08 实测推翻旧方案）：早先的 AutoDetect 用 curl 直连 `api.opencode.ai` / `models.opencode.ai`，任一超时就当校园网。实测这条判据不成立——**两种网络下这两个域名都能直连成功**（校园 0.8~2.0s、热点 8.0s；两者同时解析到 `104.20.32.17` 与 `172.66.173.149`，curl 撞上哪个纯看运气），甚至强制打 `172.66.173.149` 也是 `200/6.4s`。"通/不通"区分不了校园网和手机流量，反而会把校园网误判成「不需要代理」。现在改成读**默认路由网卡对应的连接名**（WLAN 的 `Name` 就是 SSID），命中 `CFST_OPENCODE_CAMPUS_SSID`（默认 `ZJPU-WLAN`）→ 走隧道，其余 → 直连，读不到就不猜。零流量、零 CF 握手、毫秒级。
+- **状态一变会自动重启 opencode 后台服务**：真正发请求的是 `opencode serve --service`，它的进程环境在启动那一刻就定格。脚本在切换后用分离进程调 `opencode service restart`，新服务直接带上新环境——**不用再重开终端**。代价是会中断当时正在跑的 opencode 会话（切网本来就会断）；`CFST_PROXY_WATCH_RESTART=0` 可关掉自动重启。
+- **判定该走隧道但 10808 没监听时不会硬写**：写了等于把 opencode 指向一个连不通的代理、彻底打死。脚本会返回「稍后重试」，守护进程 30 秒后再来一次，等 v2rayN 起来。
 - **为什么是 10808、为什么是 mixed**：opencode 是 Bun 编译的原生二进制，`fetch` 认 `HTTPS_PROXY`，但遇到 SOCKS 直接抛 `UnsupportedProxyProtocol`（实测）。而 v2rayN 生成的 inbound 全是 `mixed`（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`：`inbound.protocol = nameof(EInboundProtocol.mixed)`，端口 `LocalPort + (int)protocol`），同一个端口既说 SOCKS 也说 HTTP。我们那份 Custom 整包配置会覆盖它的 inbounds，所以 `Gen-Sub` 里也写成 `mixed` —— 这样**不管你现在挂的是 mux 配置还是某个 SG 节点，`127.0.0.1:10808` 都在、都能当 HTTP 代理用**，不用每换一次节点就改配置。`ALL_PROXY=socks5://...` 这种写法只会把事情搞坏。
 - **`NO_PROXY` 一定要设**：opencode 的客户端要访问它自己起的 localhost API，被代理掉之后症状是「模型列表 0 条」，看着像代理把程序搞坏了，其实是内部调用被劫持（踩过）。脚本已带上 `127.0.0.1,localhost,::1` 与内网段。
-- **改完要重开终端 + 重启 opencode 的常驻后台服务**：真正发请求的是 `opencode serve --service`，它的进程环境在启动那一刻就定格；只重开 CLI 不重开服务，症状照旧（`opencode run` 会卡死几分钟）。
+- **手动 On/Off 时仍要重开终端**：`AutoDetect` 路径会自己重启后台服务；但如果你用 `-Action On/Off` 且加了 `-NoRestart`（或 `CFST_PROXY_WATCH_RESTART=0`），就还是老规矩——重开终端 + 重启 `opencode serve --service`，否则症状照旧（`opencode run` 会卡死几分钟）。
 - **换到别的节点/订阅时**：opencode 自动跟着走当前节点，不用做任何事；心跳保活脚本会自己 `[PAUSE]`（否则会白烧那个节点的流量），切回 `CFST-AUTO-mux` 后 `[RESUME]`。
 - **实测**：`api.opencode.ai` 经该入口 `404/1.4s`（= 到达，只是路径不存在）、`models.opencode.ai/api.json` `200`、`bilibili` 仍 `0.16s` 直连（分流照常生效），并真实跑通一次免费模型：`opencode run --standalone -m opencode/deepseek-v4.1-flash-free` → 10.1 秒返回「通了」。`mixed` 端口本身也验证过：同一端口 `http://` 与 `socks5h://` 都 `200`。
 - **副作用要知情**：这是**用户级**环境变量，会影响所有认代理的程序（curl / npm / python 等）。它们本来也要靠这条隧道出网，所以正常；但若 v2rayN 内核没跑，这些程序会一起失败——此时先 `-Action Off`。
