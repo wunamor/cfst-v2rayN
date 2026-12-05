@@ -10,5 +10,7 @@ cfst.exe
 
 # 杂项
 *.log
+__pycache__/
+*.pyc
 Thumbs.db
 Desktop.ini

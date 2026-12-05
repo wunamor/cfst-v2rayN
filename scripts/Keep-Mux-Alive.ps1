@@ -91,12 +91,29 @@ if (-not $curl) {
 }
 
 $logFile = Join-Path $ProjectRoot 'data\mux_health.log'
+# 隧道健康快照：scripts\Proxy-Shim.py 逐连接读它，决定这次连接值不值得走隧道
+$healthFile = Join-Path $ProjectRoot 'data\tunnel_health'
 $codeFile = Join-Path ([System.IO.Path]::GetTempPath()) ('cfst_keepalive_codes_' + $PID + '.txt')
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
 function Write-Health([string]$Message) {
   try {
     [System.IO.File]::AppendAllText($logFile, ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + '  ' + $Message + "`r`n"), $utf8NoBom)
+  } catch { }
+}
+
+# 每轮覆盖写一份健康快照，格式：<epoch 秒> <ok> <total> <alive> <running|paused> <bucket>（无 BOM）。
+# 为什么需要它：Proxy-Shim 是 opencode 的唯一出口，它原先只在"隧道端口连不上"时降级直连，
+# 而校园网的真实故障形态是"端口活着、CONNECT 也回 200，但数据不回来"（2026-11-12 实测：
+# TLS 握手 2.6~3.7s、吞吐 23KB/s）。那种状态下 shim 会把请求一直吊到自己的 60s 空闲超时，
+# 而 opencode 10s 就超时了 —— 表现就是"开 v2rayN 就访问不了"。这里每轮都写（不是每 10 轮），
+# 让 shim 能在几十秒内看出"隧道已经不干活了"并改走直连。
+# 第 6 个字段是额度桶：shim 正在用的桶与快照的桶不一致时，这份数据说明不了那个桶的好坏，
+# 必须当作"未测量"（fail-open），否则切桶瞬间会拿旧桶的数字把新桶错误地打进直连。
+function Write-TunnelHealth([int]$Ok, [int]$Total, [int]$Alive, [string]$State, [string]$Bucket) {
+  try {
+    $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    [System.IO.File]::WriteAllText($healthFile, "$epoch $Ok $Total $Alive $State $Bucket", $utf8NoBom)
   } catch { }
 }
 
@@ -177,8 +194,11 @@ function Get-RoundArgs([int]$RoundNo) {
   return $a
 }
 
-Write-Host "[RUN] 心跳保活启动：$Concurrency 路并发背靠背，轮间睡 ${Interval}s，单请求超时 ${MaxTime}s -> http://$TargetHost$TargetPath（socks 127.0.0.1:$SocksPort）"
-Write-Health "[START] interval=${Interval}s concurrency=$Concurrency maxtime=${MaxTime}s target=$TargetHost$TargetPath"
+Write-Host "[RUN] 心跳保活启动：$Concurrency 路并发背靠背，轮间睡 ${Interval}s，单请求超时 ${MaxTime}s -> http://$TargetHost$TargetPath（socks 端口跟随 data\quota_active）"
+Write-Health "[START] interval=${Interval}s concurrency=$Concurrency maxtime=${MaxTime}s target=$TargetHost$TargetPath bucket=follow(quota_active)"
+# 先写 paused：此刻还没有任何实测样本，shim 应该按旧行为（只看端口）判断，而不是把
+# 上一轮遗留的 running 快照当真。
+Write-TunnelHealth 0 0 0 'paused' 'us'
 
 # ---- 双守卫：当前跑的是不是 mux + 隧道到底有没有在用（2026-11-08 扩展）----
 # 守卫一（2026-11-07）：用户不总是在校园网。切到别的节点/订阅后，30 路心跳会白烧
@@ -192,6 +212,13 @@ Write-Health "[START] interval=${Interval}s concurrency=$Concurrency maxtime=${M
 # 顺带好处：热点下也跳过配置漂移重载，不会在你正常上网时重启 v2rayN；
 # 回校园后 mode 变 proxy，下一轮复查就自动恢复心跳并补上重载。
 $modeFile = Join-Path $ProjectRoot 'data\proxy_mode'
+# 额度桶：us = v2rayN mux（本脚本原来的唯一目标）；hk-a / hk-b = 本地香港 xray 实例的
+# 两个 mixed 入口。心跳只保活"当前在用的桶"，否则会白烧另一个桶 30 次握手。
+$quotaFile = Join-Path $ProjectRoot 'data\quota_active'
+$hkConfigPath = Join-Path $ProjectRoot 'data\xray_hk_config.json'
+$UsSocksPort = $SocksPort
+$hkPortA = Get-IntEnv 'CFST_TUNNEL_PORT_HK_A' 10818
+$hkPortB = Get-IntEnv 'CFST_TUNNEL_PORT_HK_B' 10828
 $V2rayNConfigPath = $env:CFST_V2RAYN_CONFIG
 if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath)) {
   $dbPath = $env:CFST_V2RAYN_DB
@@ -202,6 +229,7 @@ if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath)) {
 }
 
 $nodeIps = Get-NodeIps
+$bucket = 'us'
 $round = 0
 $badStreak = 0
 $backoff = 1
@@ -212,6 +240,7 @@ $tuples = @{}
 $winNewConn = 0
 $pausedReason = ''   # '' = 在跑；'profile' = 配置不是 mux；'direct' = 隧道没在用（热点等）
 $lastReloadTry = [datetime]::MinValue
+$lastHkStartTry = [datetime]::MinValue
 
 function Test-MuxProfileActive {
   # 读不到 / 解析失败时一律返回 $true：宁可继续心跳，也不要因为守卫误判而静默停摆
@@ -233,11 +262,110 @@ function Test-TunnelInUse {
   } catch { return $true }
 }
 
+# ---- 额度桶（us / hk-a / hk-b）----
+# 读 data\quota_active；缺失或非法一律回到 us（原行为），绝不因为一个坏文件停摆。
+function Get-QuotaBucket {
+  try {
+    if (Test-Path $quotaFile) {
+      $v = ([System.IO.File]::ReadAllText($quotaFile)).Trim().ToLower()
+      if ($v -eq 'hk-a' -or $v -eq 'hk-b') { return $v }
+    }
+  } catch { }
+  return 'us'
+}
+
+function Get-BucketSocksPort([string]$Bucket) {
+  if ($Bucket -eq 'hk-a') { return $hkPortA }
+  if ($Bucket -eq 'hk-b') { return $hkPortB }
+  return $UsSocksPort
+}
+
+# 香港桶的节点 IP 来自 data\xray_hk_config.json（tags 前缀 HK-A- / HK-B-）。
+# 这与"读内核真正在跑的配置"是同一原则：xray 进程跑的就是这份文件。
+function Get-HkNodeIps([string]$Bucket) {
+  $prefix = if ($Bucket -eq 'hk-b') { 'HK-B-' } else { 'HK-A-' }
+  if (-not (Test-Path $hkConfigPath)) { return @() }
+  try {
+    $j = Get-Content $hkConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    return @($j.outbounds |
+      Where-Object { $_.tag -and $_.tag.StartsWith($prefix) } |
+      ForEach-Object { $_.settings.vnext[0].address } | Where-Object { $_ })
+  } catch { return @() }
+}
+
+function Get-NodeIpsForBucket([string]$Bucket) {
+  if ($Bucket -eq 'us') { return Get-NodeIps }
+  return Get-HkNodeIps $Bucket
+}
+
+# 只认命令行里带 xray_hk_config.json 的 xray 实例，绝不误伤 v2rayN 的内核（它跑 config.json）
+function Get-HkPids {
+  return @(Get-CimInstance Win32_Process -Filter "Name='xray.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine.Contains('xray_hk_config.json') } |
+    ForEach-Object { [int]$_.ProcessId })
+}
+
+# 香港桶的漂移 = 配置文件比 xray 进程新（Gen-Sub 换血了但实例还在跑旧 IP），或进程没了。
+# 对照 us 桶的 guiConfigs/binConfigs 比较：原理一样——判据来自"内核实际在跑的东西"。
+function Test-HkDrift {
+  if (-not (Test-Path $hkConfigPath)) { return $false }
+  $pids = Get-HkPids
+  if ($pids.Count -eq 0) { return $true }
+  $cfgTime = (Get-Item $hkConfigPath).LastWriteTime
+  $starts = @($pids | ForEach-Object {
+      try { (Get-Process -Id $_ -ErrorAction Stop).StartTime } catch { [datetime]::MaxValue }
+    })
+  $oldest = ($starts | Measure-Object -Minimum).Minimum
+  return ($cfgTime -gt $oldest)
+}
+
+# 重启香港隧道（-Restart 会先杀旧实例）。Start-TunnelHK.ps1 自带配置自检与端口校验。
+function Restart-HkTunnel {
+  $script = Join-Path $PSScriptRoot 'Start-TunnelHK.ps1'
+  if (-not (Test-Path $script)) { Write-Health '[WARN] 找不到 Start-TunnelHK.ps1，无法重启香港隧道'; return $false }
+  try {
+    Start-Process -FilePath 'powershell.exe' `
+      -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '" -Restart') `
+      -WindowStyle Hidden -Wait | Out-Null
+    return $true
+  } catch {
+    Write-Health ("[WARN] 重启香港隧道失败：{0}" -f $_.Exception.Message)
+    return $false
+  }
+}
+
 while ($true) {
+  # 每轮开头读一次额度桶（一次小文件读取）。切桶由外部写 data\quota_active 触发，
+  # 这里只跟随：换端口、换节点集合、重建指纹表，绝不重启任何进程。
+  $bucketNow = Get-QuotaBucket
+  if ($bucketNow -ne $bucket) {
+    $bucket = $bucketNow
+    $SocksPort = Get-BucketSocksPort $bucket
+    $nodeIps = Get-NodeIpsForBucket $bucket
+    $tuples = @{}
+    $winNewConn = 0
+    $waitLogged = $false
+    $round = 0          # 立刻复查一次守卫（proxy_mode=direct 时不该在新桶上白跑心跳）
+    Write-Host "[BUCKET] 额度桶切到 $bucket（socks 127.0.0.1:$SocksPort，节点 $($nodeIps.Count) 个），指纹表重建"
+    Write-Health "[BUCKET] 额度桶 -> $bucket（socks $SocksPort，节点 $($nodeIps.Count)），指纹表重建"
+  }
+
+  if (-not (Test-SocksReady)) {
+    # 香港桶的隧道由本机独立 xray 实例提供：没监听就拉起（每 60s 最多试一次），
+    # 不像 us 桶那样干等 v2rayN。us 桶保持原逻辑（等用户/内核恢复）。
+    if ($bucket -ne 'us' -and ((Get-Date) - $lastHkStartTry).TotalSeconds -ge 60) {
+      $lastHkStartTry = Get-Date
+      Write-Health "[WAIT] $bucket 端口 $SocksPort 未监听，尝试拉起香港隧道"
+      Restart-HkTunnel | Out-Null
+      Start-Sleep -Seconds 2
+    }
+  }
+
   if (-not (Test-SocksReady)) {
     if (-not $waitLogged) {
-      Write-Host "[WARN] 本地 socks 端口 $SocksPort 未监听（v2rayN 内核没开？），等待中"
-      Write-Health "[WAIT] socks $SocksPort 未监听"
+      Write-Host "[WARN] 本地 socks 端口 $SocksPort 未监听（bucket=$bucket），等待中"
+      Write-Health "[WAIT] socks $SocksPort 未监听（bucket=$bucket）"
+      Write-TunnelHealth 0 0 0 'paused' $bucket
       $waitLogged = $true
     }
     Start-Sleep -Seconds 5
@@ -247,8 +375,9 @@ while ($true) {
 
   # 每 10 轮复查一次：配置是不是 mux + 隧道是不是真的在用。任一不满足就暂停，
   # 恢复条件满足后自动 RESUME（并重建指纹表，避免把恢复瞬间的握手算成假重连）。
+  # 香港桶没有 v2rayN 的 remarks 可查，配置是否匹配由下面的漂移检测负责。
   if (($round % 10) -eq 0) {
-    $profileOk = Test-MuxProfileActive
+    $profileOk = if ($bucket -eq 'us') { Test-MuxProfileActive } else { $true }
     $tunnelOk  = Test-TunnelInUse
     $pauseReason = ''
     if (-not $profileOk) { $pauseReason = 'profile' }
@@ -265,37 +394,56 @@ while ($true) {
         }
         $pausedReason = $pauseReason
       }
+      # 暂停期间每 60 秒刷新一次，明确告诉 shim"没有在测"（shim 读到 paused 会退回只看端口）
+      Write-TunnelHealth 0 0 0 'paused' $bucket
       Start-Sleep -Seconds 60
       continue
     }
     if ($pausedReason -ne '') {
-      Write-Host "[RESUME] 配置=mux 且隧道在用，心跳恢复"
-      Write-Health "[RESUME] 守卫恢复（mux 配置 + proxy_mode=proxy），心跳恢复（指纹表重建）"
+      Write-Host "[RESUME] 守卫恢复，心跳恢复（bucket=$bucket）"
+      Write-Health "[RESUME] 守卫恢复（mux 配置 + proxy_mode=proxy），心跳恢复（指纹表重建，bucket=$bucket）"
       $pausedReason = ''
-      $nodeIps = Get-NodeIps
+      $nodeIps = Get-NodeIpsForBucket $bucket
       $tuples = @{}
     }
   }
 
-  # 每 10 轮（约 5 分钟）查一次"配置漂移"：v2rayN 已经把新订阅下载进 guiConfigs 了，
-  # 但内核还在跑旧配置（2026-11-08 实测它不会自己重载）。漂移就触发提权任务重启 v2rayN，
-  # 否则 6 小时换血形同虚设——新 IP 进了订阅、进了 burned 冷却，却从没被使用。
+  # 每 10 轮（约 5 分钟）查一次"配置漂移"，否则 6 小时换血形同虚设——
+  # 新 IP 进了订阅、进了 burned 冷却，却从没被使用。
   if (($round % 10) -eq 0) {
-    if (((Get-Date) - $lastReloadTry).TotalMinutes -ge 10) {
-      if (Test-ConfigDrift) {
-        $lastReloadTry = Get-Date
-        Write-Host '[RELOAD] 订阅已更新但内核仍在跑旧配置，触发 CFST-Reload-Core'
-        Write-Health '[RELOAD] 检测到配置漂移（订阅已更新、内核未重载），触发 CFST-Reload-Core'
-        try { schtasks /run /tn CFST-Reload-Core 2>&1 | Out-Null } catch { }
-        # 重载要重启 v2rayN（约 10 秒）。等它落定再重建指纹表，否则这段窗口会把判据打瞎。
-        Start-Sleep -Seconds 20
-        $fresh = Get-NodeIps
-        if ($fresh.Count -gt 0) {
+    if ($bucket -eq 'us') {
+      # us 桶：v2rayN 已把新订阅下载进 guiConfigs，但内核还在跑旧配置（2026-11-08 实测
+      # 它不会自己重载）。漂移就触发提权任务重启 v2rayN。
+      if (((Get-Date) - $lastReloadTry).TotalMinutes -ge 10) {
+        if (Test-ConfigDrift) {
+          $lastReloadTry = Get-Date
+          Write-Host '[RELOAD] 订阅已更新但内核仍在跑旧配置，触发 CFST-Reload-Core'
+          Write-Health '[RELOAD] 检测到配置漂移（订阅已更新、内核未重载），触发 CFST-Reload-Core'
+          try { schtasks /run /tn CFST-Reload-Core 2>&1 | Out-Null } catch { }
+          # 重载要重启 v2rayN（约 10 秒）。等它落定再重建指纹表，否则这段窗口会把判据打瞎。
+          Start-Sleep -Seconds 20
+          $fresh = Get-NodeIps
+          if ($fresh.Count -gt 0) {
+            $nodeIps = $fresh
+            $tuples = @{}
+            $winNewConn = 0
+            Write-Health '[ROTATE] 重载完成，按新配置重建指纹表（下一轮 newconn = 本次换血的握手成本）'
+          }
+        }
+      }
+    } else {
+      # 香港桶：配置文件比 xray 进程新（换血）或进程没了 → 重启实例。
+      if (Test-HkDrift) {
+        Write-Host "[RELOAD] 香港桶配置漂移，重启 xray 实例（bucket=$bucket）"
+        Write-Health "[RELOAD] 香港桶配置漂移（配置 mtime > 进程启动时间，或进程不存在），重启实例"
+        if (Restart-HkTunnel) {
+          $fresh = Get-NodeIpsForBucket $bucket
           $nodeIps = $fresh
           $tuples = @{}
           $winNewConn = 0
-          Write-Health '[ROTATE] 重载完成，按新配置重建指纹表（下一轮 newconn = 本次换血的握手成本）'
+          Write-Health "[ROTATE] 香港隧道已重启（节点 $($fresh.Count) 个），指纹表重建（下一轮 newconn = 换血成本）"
         }
+        Start-Sleep -Seconds 2
       }
     }
   }
@@ -305,7 +453,7 @@ while ($true) {
   # 早先是无条件清空，结果把同一批仍然活着的连接重新计成"新建"，
   # 制造出 round=190 newconn=30 这种假重连（2026-11-07 实测），而 newconn 正是主判据。
   if (($round % 30) -eq 1) {
-    $fresh = Get-NodeIps
+    $fresh = Get-NodeIpsForBucket $bucket
     $changed = ($fresh.Count -ne $nodeIps.Count)
     if (-not $changed) {
       foreach ($ip in $fresh) { if ($nodeIps -notcontains $ip) { $changed = $true; break } }
@@ -340,6 +488,8 @@ while ($true) {
   $total = $codes.Count
   if ($total -eq 0) { $total = $Concurrency }
   $alive = Get-AliveSessions $nodeIps
+  # 每轮都写：shim 靠它判断隧道是否还值得用（判据来自实测，不是端口是否存在）
+  Write-TunnelHealth $ok $total $alive 'running' $bucket
 
   $healthy = ($ok -ge [Math]::Max(1, [int]($Concurrency * 0.8)))
   if ($healthy) {

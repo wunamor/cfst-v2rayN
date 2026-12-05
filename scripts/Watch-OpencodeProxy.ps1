@@ -12,6 +12,13 @@
 #   - 网络名变了 → 跑一次 AutoDetect
 #   - 每轮体检一次 Proxy-Shim 端口：HTTPS_PROXY 永久指向 shim，shim 死了就等于
 #     opencode 死了，所以借 AutoDetect 把它捞回来（该函数内部会 Start-Shim）
+#   - 2026-12-05 起体检改成**功能探针**：连上 10815 发一条 GET（shim 内部直接
+#     应答 200，不出外网），2 秒内必须有回包。端口在监听不等于能用——那天
+#     17:03 事件循环卡死，端口一直 LISTEN，客户端却全是超时/ECONNREFUSED。
+#   - 连续 2 次探针失败才判挂起，重启带节流：两次重启至少隔 60 秒，连续 3 次
+#     重启仍无效就暂停 30 分钟（状态存 data\shim_restart.state，重启守护不丢）
+#   - 每 3 轮（约 30 秒）把 python/opencode/xray 的内存与句柄数写进
+#     data\resource_sample.csv，供下次内存泄露定位进程与时间
 #   - AutoDetect 返回 2（shim 起不来）→ 30 秒后重试
 #   - 状态没变就什么都不做（幂等）
 #
@@ -109,17 +116,195 @@ $ShimPort = 10815
 $pp = 0
 if ([int]::TryParse([Environment]::GetEnvironmentVariable('CFST_PROXY_SHIM_PORT'), [ref]$pp) -and $pp -gt 0) { $ShimPort = $pp }
 
+# 功能探针的目标主机：shim 在内存里直接回 200，不会解析、不会拨号，也不受
+# proxy_mode / 额度桶影响。必须与 Proxy-Shim.py 的 CFST_SHIM_HEALTH_HOST 一致。
+$HealthHost = [Environment]::GetEnvironmentVariable('CFST_SHIM_HEALTH_HOST')
+if (-not $HealthHost) { $HealthHost = 'cfst-shim-health.local' }
+
+# 重启节流参数（都有默认值，可用 .env 覆盖）
+$RestartGapSeconds = Get-IntEnv 'CFST_SHIM_RESTART_GAP' 60
+$MaxRestarts       = Get-IntEnv 'CFST_SHIM_MAX_RESTARTS' 3
+$GiveUpSeconds     = Get-IntEnv 'CFST_SHIM_GIVEUP' 1800
+$stateFile         = Join-Path $ProjectRoot 'data\shim_restart.state'
+$sampleFile        = Join-Path $ProjectRoot 'data\resource_sample.csv'
+
 function Test-PortListening([int]$Port) {
   try { return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) }
   catch { return $false }
 }
 
-Write-WatchLog ("[START] 间隔 {0}s，校园 SSID={1}，每轮体检 shim 端口 {2}" -f $Interval, $(if ($env:CFST_OPENCODE_CAMPUS_SSID) { $env:CFST_OPENCODE_CAMPUS_SSID } else { 'ZJPU-WLAN（默认）' }), $ShimPort)
+# ---------------------------------------------------------------------------
+# 功能探针：端口在监听 != 能干活
+# ---------------------------------------------------------------------------
+# 2026-12-05 17:03 实测：shim 的事件循环卡住后，10815 一直处于 LISTEN，
+# 客户端却拿到超时/ECONNREFUSED，而端口级检查每 10 秒都判定"健康"，导致
+# opencode 的模型列表请求连挂 3 分钟。这里改成真的发一条请求：shim 在内存里
+# 直接回 200（不解析、不拨号、不出外网），2 秒内没回包就算失败。
+function Test-ShimHealthy {
+  param([int]$Port, [int]$ConnectTimeoutMs = 1500, [int]$ReadTimeoutMs = 2000)
+  $client = $null
+  try {
+    $client = New-Object System.Net.Sockets.TcpClient
+    $iar = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
+    if (-not $iar.AsyncWaitHandle.WaitOne($ConnectTimeoutMs)) { return $false }
+    $client.EndConnect($iar)
+
+    $stream = $client.GetStream()
+    $stream.ReadTimeout = $ReadTimeoutMs
+    $stream.WriteTimeout = $ReadTimeoutMs
+    $req = "GET http://$HealthHost/ HTTP/1.1`r`nHost: $HealthHost`r`nConnection: close`r`n`r`n"
+    $bytes = [Text.Encoding]::ASCII.GetBytes($req)
+    $stream.Write($bytes, 0, $bytes.Length)
+
+    $buf = New-Object byte[] 128
+    $n = $stream.Read($buf, 0, $buf.Length)
+    if ($n -le 0) { return $false }
+    $text = [Text.Encoding]::ASCII.GetString($buf, 0, $n)
+    # 只认 shim 自己回的那句 "200 OK"。别的代理会回 "200 Connection Established"，
+    # 那也是 200 但不代表这个 shim 的事件循环是活的。
+    return [bool]($text -match '^HTTP/1\.[01] 200 OK')
+  } catch { return $false }
+  finally { if ($client) { $client.Close() } }
+}
+
+# ---------------------------------------------------------------------------
+# 重启状态（落盘，守护重启后不会忘记"刚重启过"）
+# ---------------------------------------------------------------------------
+function Read-RestartState {
+  $st = [pscustomobject]@{ LastRestart = 0; FailStreak = 0; GiveUpUntil = 0 }
+  try {
+    if (Test-Path $stateFile) {
+      foreach ($line in Get-Content $stateFile -ErrorAction Stop) {
+        $kv = $line.Split('=', 2)
+        if ($kv.Count -ne 2) { continue }
+        $v = 0
+        if (-not [int]::TryParse($kv[1].Trim(), [ref]$v)) { continue }
+        switch ($kv[0].Trim()) {
+          'last_restart' { $st.LastRestart = $v }
+          'fail_streak'  { $st.FailStreak  = $v }
+          'giveup_until' { $st.GiveUpUntil = $v }
+        }
+      }
+    }
+  } catch { }
+  return $st
+}
+
+function Write-RestartState($st) {
+  try {
+    $text = "last_restart=$($st.LastRestart)`nfail_streak=$($st.FailStreak)`ngiveup_until=$($st.GiveUpUntil)`n"
+    [System.IO.File]::WriteAllText($stateFile, $text, $utf8NoBom)
+  } catch { }
+}
+
+# 探针恢复正常后清零失败计数，让下一次故障重新获得完整的重启预算。
+function Reset-RestartState {
+  $st = Read-RestartState
+  if ($st.FailStreak -ne 0 -or $st.GiveUpUntil -ne 0) {
+    $st.FailStreak = 0
+    $st.GiveUpUntil = 0
+    Write-RestartState $st
+  }
+}
+
+# 杀掉挂起的 shim（端口释放后，AutoDetect 里的 Start-Shim 才会拉起新的）。
+function Stop-ShimProcess {
+  $pat = 'Proxy-' + 'Shim.py'      # 拆开拼，避免本脚本自己的命令行被匹配
+  $procs = @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+             Where-Object { $_.CommandLine -like "*$pat*" -and $_.ProcessId -ne $PID })
+  foreach ($p in $procs) {
+    try {
+      Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+      Write-WatchLog ("[KILL] 已终止无响应的 shim pid={0}" -f $p.ProcessId)
+    } catch {
+      Write-WatchLog ("[WARN] 终止 shim pid={0} 失败：{1}" -f $p.ProcessId, $_.Exception.Message)
+    }
+  }
+  if ($procs.Count -gt 0) { return [int]$procs[0].ProcessId }
+  return 0
+}
+
+# 判断这次允不允许重启：冷却期内跳过，连续失败到上限就暂停一段时间。
+# 返回 restart / cooldown / giveup / noproc。
+function Invoke-ShimRestartIfAllowed {
+  $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $st = Read-RestartState
+  if ($epoch -lt $st.GiveUpUntil) { return 'giveup' }
+  if (($epoch - $st.LastRestart) -lt $RestartGapSeconds) { return 'cooldown' }
+
+  $killed = Stop-ShimProcess
+  if ($killed -eq 0 -and (Test-PortListening $ShimPort)) {
+    # 端口还占着却找不到进程：盲目重启只会把 10815 变成"第二个 shim 起不来"，
+    # 计一次失败让 giveup 兜底，等下轮再看。
+    Write-WatchLog ("[WARN] 找不到 shim 进程但 {0} 仍在监听，跳过本次重启" -f $ShimPort)
+    $st.FailStreak = $st.FailStreak + 1
+    if ($st.FailStreak -ge $MaxRestarts) { $st.GiveUpUntil = $epoch + $GiveUpSeconds }
+    Write-RestartState $st
+    return 'noproc'
+  }
+
+  $st.LastRestart = $epoch
+  $st.FailStreak = $st.FailStreak + 1
+  if ($st.FailStreak -ge $MaxRestarts) { $st.GiveUpUntil = $epoch + $GiveUpSeconds }
+  Write-RestartState $st
+  Write-WatchLog ("[RESTART] shim 连续 2 次探针无响应，已杀 pid={0}；本轮第 {1}/{2} 次重启" -f $killed, $st.FailStreak, $MaxRestarts)
+  return 'restart'
+}
+
+# ---------------------------------------------------------------------------
+# 资源采样（定位内存泄露用，每 3 轮约 30 秒一行）
+# ---------------------------------------------------------------------------
+function Get-ProcStat([string]$Name, [string]$CmdLike) {
+  $items = @(Get-CimInstance Win32_Process -Filter "Name='$Name'" -ErrorAction SilentlyContinue)
+  if ($CmdLike) { $items = @($items | Where-Object { $_.CommandLine -like $CmdLike }) }
+  $ws = 0; $priv = 0; $handles = 0; $count = 0
+  foreach ($it in $items) {
+    $p = Get-Process -Id $it.ProcessId -ErrorAction SilentlyContinue
+    if (-not $p) { continue }
+    $count++
+    $ws      += [int]($p.WorkingSet64 / 1MB)
+    $priv    += [int]($p.PrivateMemorySize64 / 1MB)
+    $handles += [int]$p.HandleCount
+  }
+  return [pscustomobject]@{ Count = $count; WsMB = $ws; PrivMB = $priv; Handles = $handles }
+}
+
+function Write-ResourceSample([int]$Round) {
+  if ($SampleEvery -le 0 -or ($Round % $SampleEvery) -ne 0) { return }
+  $header = 'time,shim_count,shim_ws_mb,shim_priv_mb,shim_handles,oc_count,oc_ws_mb,oc_priv_mb,oc_handles,xray_count,xray_ws_mb,xray_priv_mb,xray_handles'
+  try {
+    $shim = Get-ProcStat 'python.exe' ('*' + ('Proxy-' + 'Shim.py') + '*')
+    $oc   = Get-ProcStat 'opencode.exe' '*serve*'
+    $xray = Get-ProcStat 'xray.exe' ''
+    $line = '{0},{1},{2},{3},{4},{5},{6},{7},{8},{9},{10},{11},{12}' -f `
+      (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'),
+      $shim.Count, $shim.WsMB, $shim.PrivMB, $shim.Handles,
+      $oc.Count, $oc.WsMB, $oc.PrivMB, $oc.Handles,
+      $xray.Count, $xray.WsMB, $xray.PrivMB, $xray.Handles
+
+    if (-not (Test-Path $sampleFile)) {
+      [System.IO.File]::WriteAllText($sampleFile, $header + "`r`n", $utf8NoBom)
+    } elseif ((Get-Item $sampleFile).Length -gt 2MB) {
+      Move-Item -Path $sampleFile -Destination "$sampleFile.1" -Force
+      [System.IO.File]::WriteAllText($sampleFile, $header + "`r`n", $utf8NoBom)
+    }
+    [System.IO.File]::AppendAllText($sampleFile, $line + "`r`n", $utf8NoBom)
+  } catch { }
+}
+
+$probeFails = 0                       # 连续探针失败次数，连续 2 次才判挂起
+$round = 0
+$SampleEvery = Get-IntEnv 'CFST_SHIM_SAMPLE_EVERY' 3   # 每 N 轮采一次资源样本（默认 3 ≈ 30s）
+$lastGiveUpLog = [datetime]::MinValue
+$lastCoolLog = [datetime]::MinValue
+
+Write-WatchLog ("[START] 间隔 {0}s，校园 SSID={1}，每轮功能探针 127.0.0.1:{2}" -f $Interval, $(if ($env:CFST_OPENCODE_CAMPUS_SSID) { $env:CFST_OPENCODE_CAMPUS_SSID } else { 'ZJPU-WLAN（默认）' }), $ShimPort)
 
 while ($true) {
   $name = Get-NetworkName
   if (-not $name) { $name = '' }
   $now = Get-Date
+  $round++
 
   $needRun = $false
   $reason = ''
@@ -129,11 +314,38 @@ while ($true) {
   } elseif ($retryPending -and $now -ge $nextRetry) {
     $needRun = $true
     $reason = 'retry'
-  } elseif (-not (Test-PortListening $ShimPort)) {
-    # HTTPS_PROXY 永久指向 shim，shim 死了就等于 opencode 死了。
-    # 借 AutoDetect 把它捞回来（该函数内部会 Start-Shim）。
-    $needRun = $true
-    $reason = 'shim-down'
+  } elseif (Test-ShimHealthy -Port $ShimPort) {
+    # 探针通过：清掉失败计数与重启预算
+    $probeFails = 0
+    Reset-RestartState
+  } else {
+    # 探针失败：连续 2 次才判"挂起"，避免一次抖动就杀进程
+    $probeFails++
+    if ($probeFails -ge 2) {
+      $verdict = Invoke-ShimRestartIfAllowed
+      switch ($verdict) {
+        'restart' {
+          $needRun = $true
+          $reason = 'shim-hung'
+          $probeFails = 0
+        }
+        'giveup' {
+          # 重启也救不回来：暂停一段时间，别把机器拖进无限重启
+          if (($now - $lastGiveUpLog).TotalSeconds -ge 60) {
+            $lastGiveUpLog = $now
+            Write-WatchLog ("[GIVEUP] shim 连续重启 {0} 次仍无响应，暂停重启 {1} 分钟（{2}）" -f $MaxRestarts, [int]($GiveUpSeconds / 60), $stateFile)
+          }
+        }
+        'cooldown' {
+          if (($now - $lastCoolLog).TotalSeconds -ge 30) {
+            $lastCoolLog = $now
+            Write-WatchLog ("[COOL] shim 无响应，距上次重启不足 {0}s，本轮不重启" -f $RestartGapSeconds)
+          }
+        }
+      }
+    } else {
+      Write-WatchLog ("[PROBE] shim 127.0.0.1:{0} 无响应（连续 {1}/2 次）" -f $ShimPort, $probeFails)
+    }
   }
 
   if ($needRun) {
@@ -145,7 +357,7 @@ while ($true) {
     if ($code -eq 2) {
       $retryPending = $true
       $nextRetry = (Get-Date).AddSeconds(30)
-      Write-WatchLog ("[WAIT] net={0} reason={1} 端口未监听，30s 后重试 {2}ms" -f $name, $reason, $ms)
+      Write-WatchLog ("[WAIT] net={0} reason={1} 探针未通过，30s 后重试 {2}ms" -f $name, $reason, $ms)
     } else {
       $retryPending = $false
       $lastNet = $name
@@ -155,6 +367,7 @@ while ($true) {
     }
   }
 
+  Write-ResourceSample -Round $round
   if ($Once) { break }
   Start-Sleep -Seconds $Interval
 }

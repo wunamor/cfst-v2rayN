@@ -352,5 +352,119 @@ if ($muxSubOn -and $ips.Count -ge 1) {
   Write-Host "[OK] 整包 mux 订阅：$($ips.Count) 个 outbound (mux 并发 $muxConcurrency, 本地 socks $localSocksPort / $httpDesc, roundRobin, 分流 $routeSource) -> $muxPath"
 }
 
+# ---- 香港双源 IP 额度桶的本地 xray 整包配置 ----
+# 为什么需要它：opencode 免费额度按"源 IP / 桶"计算，一个桶用完后换出口 IP 可以继续用。
+# 香港那台机器上绑了两个 IPv4（同一域名、两条不同 WS path，源站各自 inet4_bind_address），
+# 所以是两份额外的桶（hk-a / hk-b）。这里生成的是**自己跑的 xray 配置**（对象，不是
+# v2rayN 的 JSON 数组订阅），由 Start-TunnelHK.vbs 拉起，监听 10818 / 10828 两个 mixed 入口。
+# 与 v2rayN（10808，美国桶）完全隔离：v2rayN 怎么重载都不影响这两个入口。
+# CFST_TUNNEL_HK=0 关闭；缺 CFST_HK_HOST / 两条 path 时只 [WARN] 跳过，不影响主订阅。
+$hkOn = ($env:CFST_TUNNEL_HK -ne '0')
+$hkHost = $env:CFST_HK_HOST
+$hkPathA = $env:CFST_HK_PATH_A
+$hkPathB = $env:CFST_HK_PATH_B
+$hkPortA = 10818
+if ([int]::TryParse($env:CFST_TUNNEL_PORT_HK_A, [ref]$hkPortA)) { } else { $hkPortA = 10818 }
+$hkPortB = 10828
+if ([int]::TryParse($env:CFST_TUNNEL_PORT_HK_B, [ref]$hkPortB)) { } else { $hkPortB = 10828 }
+if ($hkPortA -le 0) { $hkPortA = 10818 }
+if ($hkPortB -le 0) { $hkPortB = 10828 }
+
+if ($hkOn -and ([string]::IsNullOrWhiteSpace($hkHost) -or [string]::IsNullOrWhiteSpace($hkPathA) -or [string]::IsNullOrWhiteSpace($hkPathB))) {
+  Write-Host '[WARN] 香港额度桶缺少配置（CFST_HK_HOST / CFST_HK_PATH_A / CFST_HK_PATH_B），本轮不生成 xray_hk_config.json'
+  $hkOn = $false
+}
+
+if ($hkOn -and $ips.Count -ge 1) {
+  # 每条 PATH 一套 30 个 outbound（一个 CF 边缘 IP 一条，tag 前缀区分桶）。
+  $hkOutbounds = @()
+  foreach ($ip in $ips) {
+    foreach ($pair in @(
+        @{ Tag = 'HK-A'; Path = $hkPathA; Prefix = 'lb-a' },
+        @{ Tag = 'HK-B'; Path = $hkPathB; Prefix = 'lb-b' })) {
+      $hkOutbounds += [ordered]@{
+        tag            = "$($pair.Tag)-$ip"
+        protocol       = 'vless'
+        settings       = [ordered]@{
+          vnext = @([ordered]@{
+            address = [string]$ip
+            port    = 443
+            users   = @([ordered]@{ id = $Uuid; encryption = 'none' })
+          })
+        }
+        streamSettings = [ordered]@{
+          network      = 'ws'
+          security     = 'tls'
+          tlsSettings  = [ordered]@{ serverName = [string]$hkHost; allowInsecure = $false }
+          wsSettings   = [ordered]@{ path = [string]$pair.Path; host = [string]$hkHost }
+        }
+        mux            = [ordered]@{ enabled = $true; concurrency = $muxConcurrency; xudpConcurrency = 16; xudpProxyUDP443 = 'reject' }
+      }
+    }
+  }
+  $hkOutbounds += [ordered]@{ tag = 'direct'; protocol = 'freedom' }
+  $hkOutbounds += [ordered]@{ tag = 'block'; protocol = 'blackhole' }
+
+  # 分流规则按入口复制一份：direct/block 原样保留，原本走 'lb' 的改成各自入口的均衡器。
+  # 这样从 10818 进来的流量只落到 HK-A 的 30 个 IP，从 10828 进来的只落到 HK-B。
+  $hkRules = @()
+  foreach ($pair in @(@{ In = 'hk-a-in'; Lb = 'lb-a' }, @{ In = 'hk-b-in'; Lb = 'lb-b' })) {
+    foreach ($r in $routeRules) {
+      $copy = [ordered]@{}
+      foreach ($k in $r.Keys) {
+        if ($k -eq 'balancerTag') { $copy['balancerTag'] = $pair.Lb } else { $copy[$k] = $r[$k] }
+      }
+      if (-not $copy.Contains('inboundTag')) { $copy['inboundTag'] = @($pair.In) }
+      $hkRules += $copy
+    }
+  }
+
+  $hkProfile = [ordered]@{
+    # 日志写进项目 data\ 下，便于事后判断"隧道是不是根本没起来"；绝对路径避免工作目录歧义
+    log      = [ordered]@{
+      loglevel  = 'warning'
+      output    = (Join-Path $ProjectRoot 'data\xray_hk.log')
+      timestamp = $true
+    }
+    inbounds = @(
+      [ordered]@{
+        tag = 'hk-a-in'; listen = '127.0.0.1'; port = $hkPortA; protocol = 'mixed'
+        settings = [ordered]@{ auth = 'noauth'; udp = $true }
+        sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
+      },
+      [ordered]@{
+        tag = 'hk-b-in'; listen = '127.0.0.1'; port = $hkPortB; protocol = 'mixed'
+        settings = [ordered]@{ auth = 'noauth'; udp = $true }
+        sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
+      }
+    )
+    outbounds = $hkOutbounds
+    routing   = [ordered]@{
+      domainStrategy = 'IPIfNonMatch'
+      balancers      = @(
+        [ordered]@{ tag = 'lb-a'; selector = @('HK-A-'); strategy = [ordered]@{ type = 'roundRobin' } },
+        [ordered]@{ tag = 'lb-b'; selector = @('HK-B-'); strategy = [ordered]@{ type = 'roundRobin' } }
+      )
+      rules = @($hkRules)
+    }
+  }
+
+  # 体积守卫：60 个 outbound 正常约 150 KB；异常膨胀（字符串带附加属性）时立刻失败。
+  $hkOneProbe = ConvertTo-Json -InputObject $hkOutbounds[0] -Depth 8 -Compress
+  if ($hkOneProbe.Length -gt 4000) {
+    Write-Host "[FAIL] 香港 xray 配置序列化异常：单个 outbound 达 $($hkOneProbe.Length) 字符，已中止"
+    exit 1
+  }
+  $hkText = ConvertTo-Json -InputObject $hkProfile -Depth 12
+  if ($hkText.Length -gt 400000 -or $hkText.Contains('PSPath')) {
+    Write-Host "[FAIL] 香港 xray 配置体积异常：$($hkText.Length) 字符，已中止"
+    exit 1
+  }
+  $hkOutPath = Join-Path -Path $ProjectRoot -ChildPath 'data\xray_hk_config.json'
+  [System.IO.File]::WriteAllText($hkOutPath, $hkText, $utf8NoBom)
+  # 只打印桶的数量与端口，不回显域名外的任何凭据
+  Write-Host "[OK] 香港额度桶配置：2 条 WS path x $($ips.Count) 个边缘 IP（mux 并发 $muxConcurrency，mixed $hkPortA / $hkPortB，roundRobin，分流 $routeSource）-> $hkOutPath"
+}
+
 Write-Host "[OK] 订阅生成完成：vmess 优选 $($vmessList.Count) 个 (上限 $TopN) + 手动链接 $($rawList.Count) 个 + 策略组 $($groupList.Count) 个，写入 $OutPath"
 exit 0

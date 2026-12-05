@@ -15,6 +15,8 @@ CFST/
 ├── Start-KeepAlive.vbs # 静默启动 mux 心跳保活守护
 ├── Start-ProxyWatch.vbs # 静默启动 opencode 代理自动切换守护
 ├── Start-ShimProxy.vbs # 静默启动本地代理转发器（HTTPS_PROXY 永久指向它）
+├── Start-TunnelHK.vbs  # 静默启动香港额度桶隧道（独立 xray 实例，mixed 10818/10828）
+├── Start-QuotaWatch.vbs # 静默启动额度守护（opencode 额度耗尽自动切源 IP）
 ├── Reload-Core.vbs     # 由计划任务 CFST-Reload-Core（提权）调用的内核重载入口
 ├── cfst.exe            # CloudflareSpeedTest（第三方，需自行下载，不入库）
 ├── .env                # 私密配置（不入库，见下方"配置"）
@@ -22,14 +24,16 @@ CFST/
 ├── scripts/
 │   ├── Fetch-IP.ps1    # 拉取 CIDR 原始列表 → data\ip.txt
 │   ├── Ping-IP.ps1     # 黑名单过滤 + TCP Ping 测速，按延迟取 Top N → data\surviving_ips.txt
-│   ├── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt）
+│   ├── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt；香港双桶 → data\xray_hk_config.json）
 │   ├── Check-Node-Life.ps1  # 存活台账（纯 TCP，看不见软封锁）
-│   ├── Keep-Mux-Alive.ps1   # mux 心跳保活：把 30 条会话一直吊住，每个 IP 只握 1 次手
+│   ├── Keep-Mux-Alive.ps1   # mux 心跳保活：只保活当前额度桶，每个 IP 只握 1 次手
 │   ├── Reload-Core.ps1      # 订阅更新后内核没换 IP 时，重启 v2rayN 让新配置真正生效
 │   ├── Install-ReloadTask.ps1 # 一次性注册提权任务 CFST-Reload-Core（需管理员）
-│   ├── Proxy-Shim.py        # 本地 HTTP 代理：按 data\proxy_mode 逐条决定 直连 / 转隧道
+│   ├── Start-TunnelHK.ps1   # 启动/重启香港额度桶的独立 xray 实例（含配置自检与端口校验）
+│   ├── Watch-Quota.ps1      # 额度守护：读 opencode 日志，额度耗尽自动切下一个源 IP 并探针自证
+│   ├── Proxy-Shim.py        # 本地 HTTP 代理：按 data\proxy_mode 逐条决定 直连 / 转隧道；按 data\quota_active 选桶
 │   ├── Set-OpencodeProxy.ps1 # 切换 opencode 直连/隧道（只写 proxy_mode 一行，不改环境变量）
-│   └── Watch-OpencodeProxy.ps1 # 常驻守护：网络一变就重新判断 + 每轮体检 shim 端口
+│   └── Watch-OpencodeProxy.ps1 # 常驻守护：网络一变就重新判断 + 每轮功能探针 shim（在监听≠能干活）
 ├── data/               # 运行产物（不入库）
 └── temp/               # 临时文件（不入库）
 ```
@@ -63,6 +67,12 @@ Copy-Item .env.example .env
 | `CFST_LOCAL_HTTP_PORT` | mux 配置里额外的 **HTTP 代理入口**端口（0=关闭）。注意：实测 v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`，这个 10809 并不在监听——要 HTTP 代理口请用 10808（mixed，同端口同时说 SOCKS 和 HTTP） | `10809` |
 | `CFST_PROXY_SHIM_PORT` | `Proxy-Shim.py` 的监听端口，也就是 `HTTPS_PROXY` **永久指向**的端口。别贴着 xray 的端口段（实测它占 10808/10810/10812 且会随 inbound 数量漂移） | `10815` |
 | `CFST_TUNNEL_PORT` | shim 在 `proxy` 模式下转发到的隧道入口（v2rayN 的 mixed 口） | `10808` |
+| `CFST_TUNNEL_HEALTH_MIN_RATE` | **健康门控**：心跳快照里成功率低于此值时，shim 直接把连接走直连（隧道"活着但不干活"的兜底） | `0.8` |
+| `CFST_TUNNEL_HEALTH_MAX_AGE` | 健康快照超过这么多秒没刷新就当作"没在测"，退回只看端口的老行为（心跳暂停/刚启动时用） | `60` |
+| `CFST_TUNNEL_FIRSTBYTE_TIMEOUT` | **首字节兜底**：CONNECT 通了但这么多秒内上游一个字节都不回，就断开改直连并重放首包（只对 443 的 CONNECT 生效） | `8` |
+| `CFST_ADDR_CONNECT_TIMEOUT` | **直连地址并发竞速**：每个解析出的地址单独超时（CF 域名常返回多个 A/AAAA，其中一个是黑洞；旧实现按 DNS 顺序试，第一个死地址就吃掉全部 15 秒） | `3.0` |
+| `CFST_ADDR_RESOLVE_TIMEOUT` | 域名解析超时（秒），避免 DNS 卡住拖死整条连接 | `5.0` |
+| `CFST_ADDR_COOLDOWN` | 坏地址记忆期（秒）：同一 `(域名, IP)` 连败 2 次后，这段时间内排到最后再试 | `600` |
 | `CFST_OPENCODE_CAMPUS_SSID` | 校园网 SSID 名单（逗号分隔、忽略大小写）。**命中就写 `proxy`，其余写 `direct`**——判据是网络身份，不是连通性。**同时决定心跳跑不跑**：`direct` 时 `Keep-Mux-Alive` 自动暂停（热点没必要保活隧道）。用别的 SSID 上校园网时记得加进来，否则心跳会误停 | `ZJPU-WLAN` |
 | `CFST_PROXY_WATCH` | `1` 启用常驻守护（`Start-ProxyWatch.vbs`，已挂启动目录），`0` 关闭 | `1` |
 | `CFST_PROXY_WATCH_INTERVAL` | 守护轮询间隔（秒）：网络名一变就重新判断；另外每轮体检 shim 端口，挂了自动捞回 | `10` |
@@ -72,6 +82,16 @@ Copy-Item .env.example .env
 | `CFST_KEEPALIVE_CONCURRENCY` | 每轮并发请求数 = 要保活的 mux 会话数，**必须等于节点数**（少了热点集合会随轮次漂移，等于没保活） | `30` |
 | `CFST_KEEPALIVE_MAXTIME` | 单请求超时（秒）。冷启动一轮要 15 秒上下，给小了会把好轮判成坏轮 | `25` |
 | `CFST_KEEPALIVE_TARGET` | 心跳目标域名，必须走均衡器（catch-all），不能是自己的源站域名 | `cp.cloudflare.com` |
+| `CFST_HK_HOST` | 香港额度桶的源站域名（须与源站 nginx `server_name`、sing-box 的 WS 入口一致） | `hk.example.com` |
+| `CFST_HK_PATH_A` / `CFST_HK_PATH_B` | 同一域名下的两条 WS path（等价凭据，随机 16 位十六进制）；各自对应源站一个 IPv4 | `/ws/<随机值>` |
+| `CFST_TUNNEL_PORT_HK_A` / `CFST_TUNNEL_PORT_HK_B` | 本地香港 xray 实例的两个 mixed 入口（hk-a / hk-b） | `10818` / `10828` |
+| `CFST_TUNNEL_HK` | `1` 启用香港额度桶隧道（`Start-TunnelHK.vbs` 拉起），`0` 只用美国桶 | `1` |
+| `CFST_QUOTA_WATCH` | `1` 启用额度守护（`Start-QuotaWatch.vbs`），`0` 关闭自动切桶（仍可手动写 `data\quota_active`） | `1` |
+| `CFST_QUOTA_WATCH_INTERVAL` | 额度守护轮询 opencode 日志的间隔（秒），只读尾部增量 | `30` |
+| `CFST_QUOTA_PROBE_TIMEOUT` | 切桶后探针超时（秒）：探针 = 一条真实的最小模型请求，失败自动回滚 | `120` |
+| `CFST_QUOTA_MODEL` | 探针使用的免费模型 | `opencode/deepseek-v4.1-flash-free` |
+| `CFST_OPENCODE_EXE` | （可选）opencode 启动器路径；留空自动从 PATH 找 `opencode.cmd` | `D:\...\opencode.cmd` |
+| `CFST_XRAY_PATH` / `CFST_XRAY_ASSET` | （可选）香港隧道用的 `xray.exe` 与 geo 资源目录；留空从 `CFST_V2RAYN_DB` 推导 | `D:\...\bin\xray\xray.exe` |
 
 ### 安全注意
 
@@ -143,6 +163,26 @@ Register-ScheduledTask -TaskName 'CFST-Update' -Action $act -Trigger $trg -Setti
 
 **同一套 `Main.ps1` 只许挂一条定时任务**：两条并存等于每 6 小时烧 60 个 IP，冷却池会成倍消耗（2026-10-23 清理过一次：当时 `InteractiveToken` 的任务在开机补跑时弹窗，与本机静默任务重复）。
 
+### 6. 额度桶切换（opencode 免费额度）
+
+opencode 的免费模型按**源 IP** 计量。一个源 IP 用完后，把出口换成另一个源 IP 可以继续免费用（不伪造客户端标识、不买 OpenCode Go）。本项目把出口分成三个"额度桶"：
+
+| 桶 | 出口 | 本地入口 | 说明 |
+| --- | --- | --- | --- |
+| `us` | 美国源站（经 CF 优选 IP） | `127.0.0.1:10808`（v2rayN mux） | 默认桶，即原来的整条链路 |
+| `hk-a` | 香港机器 IPv4 #1 | `127.0.0.1:10818`（独立 xray） | 同一域名、不同 WS path，源站 `inet4_bind_address` 绑不同源 IP |
+| `hk-b` | 香港机器 IPv4 #2 | `127.0.0.1:10828`（独立 xray） | 同上 |
+
+杭州节点已备案，跳过不用。
+
+- **切换只写一行文本**：`data\quota_active`（`us` / `hk-a` / `hk-b`）。`Proxy-Shim.py` 每条连接读它决定把 HTTP CONNECT 交给哪个端口，不重启任何进程、不改环境变量。
+- **触发**：`scripts\Watch-Quota.ps1` 每 `CFST_QUOTA_WATCH_INTERVAL` 秒扫一次 opencode 日志尾部增量，匹配 `Free usage limit reached` / `AI.Error.QuotaExceeded`；启动时偏移置到文件末尾，历史错误不会误触发。只在 `data\proxy_mode=proxy` 时动作。
+- **自证与回滚**：切到下一桶后发一条 `opencode run --standalone -m <CFST_QUOTA_MODEL>` 探针；stdout 有模型回复且无额度错误 = 成功；失败自动回滚到上一个桶并冷却 10 分钟（`[ABORT]`）。
+- **香港隧道**：`scripts\Start-TunnelHK.ps1` 跑一个独立 xray 实例（`data\xray_hk_config.json`，由 `Gen-Sub.ps1` 生成：2 条 WS path × 30 个 CF 边缘 IP，全部开 mux + roundRobin），与 v2rayN 完全隔离——v2rayN 每 30 分钟重载订阅都碰不到 10818/10828。
+- **心跳跟随当前桶**：`Keep-Mux-Alive.ps1` 每轮读 `quota_active`，只保活当前桶（us 读 `binConfigs\config.json`；香港桶读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-` 前缀）；香港桶的漂移检测 = 配置 mtime > xray 进程启动时间 → 调 `Start-TunnelHK.ps1 -Restart`。切换桶时另一个桶空闲，会一次性多付约 30 次握手，这是设计内成本。
+
+三个启动项（`Start-KeepAlive.vbs` / `Start-TunnelHK.vbs` / `Start-QuotaWatch.vbs`）都已放本机启动目录。
+
 ## 源站部署（sing-box 双配置）
 
 推荐源站同一台机器上**两份配置并存**（233boy sing-box 脚本里分别执行两次 `1) 添加配置`）：
@@ -205,6 +245,19 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 
 - 脚本再 `1) 添加配置` → 选 `18) VLESS-REALITY`，SNI 伪装与端口随意（如 `aws.amazon.com` / `443`），**全程不需要也不应该开 CF 代理**——Reality 是直连 TLS 握手，挂橙云反而废掉
 - 输出的 `vless://` 整条链接填入 `.env` 的 `CFST_RAW_LINKS`（多条用 `;` 分隔）。Gen-Sub 每次生成订阅都会原样合入尾部，控制台只打码显示协议/服务器/别名
+
+### 配置三：香港双源 IP 额度桶（同一域名、两条 WS path）
+
+opencode 的免费额度按源 IP 计，所以香港机器上**绑两个 IPv4**，各做一个额度桶（`hk-a` / `hk-b`），本地由独立 xray 实例（`data\xray_hk_config.json`）同时开 `10818` / `10828` 两个 mixed 入口。
+
+1. **sing-box 侧**：两份 VLESS-WS inbound（如 `10101` / `10102`），各配一条随机 path；两个 outbound 分别 `inet4_bind_address` 绑 `103.112.184.233` / `223.254.129.216`（各自作为出站源 IP），再加两个只用于诊断的 socks inbound（`10111` / `10112`）。`systemctl enable --now` 常驻。
+2. **OpenResty 侧**：在 `/opt/1panel/www/conf.d/` 加 vhost（`server_name hk.774821.xyz`），两条 `location ^~ <path>` 各自 `proxy_pass http://127.0.0.1:10101|10102`，必须带 `proxy_http_version 1.1` + `Upgrade`/`Connection "upgrade"` 头；`location /` 直接 `return 404`。
+3. **⚠ 1Panel WAF 的隐形 403（2026-12-05 踩过）**：1Panel WAF 按 nginx `$server_name` 去 `1pwaf/data/conf/sites.json` 找站点，找不到就套 `unknownWebsite` 规则回 **403 + `data/html/unknown.html`（标题「网站不存在」）**，看起来像"源站坏了"。手工加的 vhost 必须同时：
+   - 在 `sites.json` 追加 `{"key":"hk.774821.xyz","domains":["hk.774821.xyz"],"host":["hk.774821.xyz:80"]}`
+   - 建 `1pwaf/data/sites/hk.774821.xyz/`（复制现有站点的 `config.json` + `rules/`）
+   - 1Panel 重写站点列表时会把这些条目冲掉，所以用 `ensure-waf-site.py` + `cfst-hk-waf.timer`（每 60 秒、仅变更时 reload）自愈
+4. **验证**：源站直连（`--resolve ...:443:<源站IP>`，绕开 CF）普通 GET 真实 path 应返回 `400`（sing-box 对非 WS 请求的正常应答），WS upgrade 返回 `101`；经 CF 访问同样 101。
+5. 本地 `.env` 填 `CFST_HK_HOST` / `CFST_HK_PATH_A` / `CFST_HK_PATH_B`，重跑 `Gen-Sub.ps1` 生成 `data\xray_hk_config.json`，再 `Start-TunnelHK.vbs` 启动。
 
 ### 部署完的本地同步
 
@@ -295,6 +348,7 @@ v2rayN → CF边缘(橙云:443) → OpenResty(443, TLS终结) → 127.0.0.1:<内
 - **两个守卫：不该跑的时候就停**（2026-11-08 扩展）。守卫一：`binConfigs\config.json` 的 `remarks` 不是 `CFST-AUTO-mux`（你切到别的节点了）→ `[PAUSE]`，不白烧那个节点的流量。守卫二：`data\proxy_mode` 是 `direct`（当前网络不需要隧道，比如手机热点）→ `[PAUSE] proxy_mode=direct`，省手机流量、省换血后那 30 次握手。两个守卫都是"读不到就放行"，且每 60 秒复查、条件满足自动 `[RESUME]` 并重建指纹表。**判据与"挂哪个节点"无关**，只看隧道到底有没有在用。附带效果：热点下也跳过配置漂移重载，不会在你正常上网时重启 v2rayN；回校园后 mode 变 `proxy`，下一轮复查就恢复心跳并补上重载
 - **健康日志** `data\mux_health.log`（`round/ok/alive/newconn/backoff/elapsed_ms`，每 10 轮一行，>2MB 自动轮转）——这是现在**唯一能反映"隧道到底能不能用"的判据**（`node_life.csv` 只测 TCP，看不见软封锁）
 - **启动**：已挂进用户启动目录（`Start-KeepAlive.vbs.lnk`，与 `Start-Server.vbs.lnk` 同套路：`wscript.exe` + VBS，静默无窗口）。也可双击根目录 `Start-KeepAlive.vbs`；`CFST_KEEPALIVE=0` 关闭
+- **只保活当前额度桶（2026-12-05）**：每轮读 `data\quota_active`——`us` 读 `binConfigs\config.json` 走 10808；`hk-a` / `hk-b` 读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-` 前缀，端口跟随 10818/10828。香港桶的配置漂移（配置 mtime > xray 进程启动时间）会自动 `Start-TunnelHK.ps1 -Restart`
 - 代价：约 5 req/s 的 204 探测流量走源站出口（百 MB/天量级）。嫌重可以调大 `CFST_KEEPALIVE_INTERVAL`，但一旦超过 9 秒会话就会开始重连，收益归零
 
 **v2rayN 端两种接法（互不影响，可随时切）**：
@@ -356,8 +410,11 @@ Get-Content data\mux_health.log -Tail 20
 
 - **判据是网络身份，不是连通性测试**（2026-11-08 实测推翻旧方案）：早先的 AutoDetect 用 curl 直连 `api.opencode.ai` / `models.opencode.ai`，任一超时就当校园网。实测这条判据不成立——**两种网络下这两个域名都能直连成功**（校园 0.8~2.0s、热点 8.0s；两者同时解析到 `104.20.32.17` 与 `172.66.173.149`，curl 撞上哪个纯看运气），甚至强制打 `172.66.173.149` 也是 `200/6.4s`。"通/不通"区分不了校园网和手机流量，反而会把校园网误判成「不需要代理」。现在改成读**默认路由网卡对应的连接名**（WLAN 的 `Name` 就是 SSID），命中 `CFST_OPENCODE_CAMPUS_SSID`（默认 `ZJPU-WLAN`）→ 走隧道，其余 → 直连，读不到就不猜。零流量、零 CF 握手、毫秒级。
 - **为什么不靠"改环境变量 + 重启服务"（2026-11-08 实测踩坑后改掉）**：真正发请求的是常驻的 `opencode serve --service`，它的进程环境在**启动那一刻就定格**。守护改完注册表再去 `opencode service restart`，会和一个**切网前就存在的 opencode 客户端**抢着拉起服务——那个客户端进程环境里还带着旧值，它一拉起就把新值污染回去。实测守护日志写着 `[RESTART] ok（pid 26244 → 23712）`，可活着的其实是 15 秒前由旧客户端拉起的 pid 22804，`HTTPS_PROXY` 仍是校园时代的 10808：判据看着全绿，实际没切换。现在环境变量恒定不变，竞态从根上消失，**切网也不再需要重启任何进程**（实测两个方向的切换都不改变量、不动 pid）。只有首次把 `HTTPS_PROXY` 迁到 shim 端口时会重启一次服务。
-- **隧道没起来不会把 opencode 打死**：`proxy` 模式下 shim 发现 `10808` 连不上就自动降级直连（`data\shim_proxy.log` 里 `[FALLBACK]`），实测把隧道口指向不存在的端口后 `cp.cloudflare.com` 依然 `204/2.7s`。老做法是"端口没监听就 `exit 2` 干等 30 秒"，现在这条路径已经不需要了。
-- **shim 挂了会自动被捞回来**：`HTTPS_PROXY` 永久指向它，所以它就是单点。守护每轮体检该端口（进程内 CIM 查询，约 50ms），没监听就借 `AutoDetect` 重新拉起。实测：手动杀掉 shim 后 **25 秒**恢复，日志 `reason=shim-down`。
+- **隧道没起来不会把 opencode 打死**：`proxy` 模式下 shim 发现 `10808` 连不上就自动降级直连（`data\shim_proxy.log` 里 `[FALLBACK]`），实测把隧道口指向不存在的端口后 `cp.cloudflare.com` 依然 `204/2.7s`。老做法是"端口没监听就 `exit 2` 干等 30 秒"，现在这条路径已经不需要了。**2026-12-05 起两个方向都回退**：`direct` 连不上目标时改走隧道（`direct->proxy`），因为热点/校园网里经常出现"CF 边缘直连黑洞、隧道可达"。
+- **直连会并发试所有解析地址**（2026-12-05）：`opencode.ai` 的两条 A 记录一活一死（`104.18.10.66` 通 / `104.18.11.66` 黑洞），而 `getaddrinfo` 把死地址排在前面，旧的 `asyncio.open_connection(host, port)` 会在第一个地址上耗尽 15 秒预算、第二个根本没机会试，表现就是"时时通时不通、`[ERR] ... TimeoutError` 刷屏"。现在每个地址独立超时（默认 3 秒）并发连，连败 2 次的 `(域名, IP)` 冷却 10 分钟。实测死地址恰好 3.0s 放弃、活地址 0.2s 连上。**已知边界**：首字节闸管不了吞吐——`models.opencode.ai` 的 2.5MB 目录直连 11.2s，走隧道 19.7~60s+ 且可能中途卡死（mux 一条连接钉在一个节点上，节点慢就整条慢）。
+- **shim 挂了会自动被捞回来**：`HTTPS_PROXY` 永久指向它，所以它就是单点。守护每轮做一次**功能探针**（2026-12-05 起，不再只看端口）：连上 10815 发 `GET http://cfst-shim-health.local/`，shim 在内存里直接回 `200 OK`（不解析、不拨号、不出外网），2 秒内必须有回包；**连续 2 次失败**才判挂起，杀掉无响应的进程后借 `AutoDetect` 重新拉起。重启带节流（`CFST_SHIM_RESTART_GAP` 60 秒冷却、连续 `CFST_SHIM_MAX_RESTARTS` 3 次无效暂停 30 分钟），**不会无限重启**。实测：手动杀掉 shim 后 **25 秒**恢复（`reason=shim-down`）；模拟"端口在听但事件循环卡死"时，两轮探针后自动 `[PROBE]` → `[KILL]` → `[RESTART]` 恢复。另外 shim 自己也有事件循环看门狗：卡死 `CFST_SHIM_LAG_TIMEOUT`（15 秒）会落全线程栈到 `data\shim_proxy.log`（`[LAG]`）再退出(3)，下次再卡直接能看到卡在哪一行。
+- **内存泄露取证**：守护每 `CFST_SHIM_SAMPLE_EVERY`（默认 3）轮把 `python / opencode / xray` 的 WS / Private / 句柄数追加到 `data\resource_sample.csv`（>2MB 轮转）。下次再出现"内存一路涨"，直接看是哪个进程、从哪一刻开始涨，不用事后猜。
+
 - **为什么隧道口是 10808、为什么是 mixed**：opencode 是 Bun 编译的原生二进制，`fetch` 认 `HTTPS_PROXY`，但遇到 SOCKS 直接抛 `UnsupportedProxyProtocol`（实测）。而 v2rayN 生成的 inbound 全是 `mixed`（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`），同一端口既说 SOCKS 也说 HTTP，所以**不管当前挂的是 mux 整包配置还是某个普通节点，`127.0.0.1:10808` 都能当 HTTP 代理用**。注意：`Gen-Sub` 里那个 `CFST_LOCAL_HTTP_PORT=10809` 备用口实测**并没有在监听**（v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`，实际只有 10808/10810），别拿它当依赖；另外 shim 的端口也**别贴着 10808 段**——xray 会占 10808/10810/10812 并随 inbound 数量往上漂移，所以默认用 10815。
 - **`NO_PROXY` 一定要设**：opencode 的客户端要访问它自己起的 localhost API，被代理掉之后症状是「模型列表 0 条」，看着像代理把程序搞坏了，其实是内部调用被劫持（踩过）。脚本已带上 `127.0.0.1,localhost,::1` 与内网段。
 - **手动 On/Off 立刻生效、不用重开终端**：它只改 `data\proxy_mode`，shim 下一条新连接就按新模式走。老的"改了环境变量要重开终端 / 重启服务"这一整套约束随环境变量方案一起作废。
