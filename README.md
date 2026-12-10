@@ -73,6 +73,7 @@ Copy-Item .env.example .env
 | `CFST_ADDR_CONNECT_TIMEOUT` | **直连地址并发竞速**：每个解析出的地址单独超时（CF 域名常返回多个 A/AAAA，其中一个是黑洞；旧实现按 DNS 顺序试，第一个死地址就吃掉全部 15 秒） | `3.0` |
 | `CFST_ADDR_RESOLVE_TIMEOUT` | 域名解析超时（秒），避免 DNS 卡住拖死整条连接 | `5.0` |
 | `CFST_ADDR_COOLDOWN` | 坏地址记忆期（秒）：同一 `(域名, IP)` 连败 2 次后，这段时间内排到最后再试 | `600` |
+| `CFST_PIPE_IDLE_TIMEOUT` | **整条连接**（两个方向合计）空闲多少秒才回收。**不要用单方向超时**：流式回答生成期"客户端→上游"零字节，按方向计时会在约 60 秒处掐断长回答（见历史 Bug #13）。只影响真正死掉的连接（会打 `[IDLE]`） | `300` |
 | `CFST_OPENCODE_CAMPUS_SSID` | 校园网 SSID 名单（逗号分隔、忽略大小写）。**命中就写 `proxy`，其余写 `direct`**——判据是网络身份，不是连通性。**同时决定心跳跑不跑**：`direct` 时 `Keep-Mux-Alive` 自动暂停（热点没必要保活隧道）。用别的 SSID 上校园网时记得加进来，否则心跳会误停 | `ZJPU-WLAN` |
 | `CFST_PROXY_WATCH` | `1` 启用常驻守护（`Start-ProxyWatch.vbs`，已挂启动目录），`0` 关闭 | `1` |
 | `CFST_PROXY_WATCH_INTERVAL` | 守护轮询间隔（秒）：网络名一变就重新判断；另外每轮体检 shim 端口，挂了自动捞回 | `10` |
@@ -414,6 +415,7 @@ Get-Content data\mux_health.log -Tail 20
 - **直连会并发试所有解析地址**（2026-12-05）：`opencode.ai` 的两条 A 记录一活一死（`104.18.10.66` 通 / `104.18.11.66` 黑洞），而 `getaddrinfo` 把死地址排在前面，旧的 `asyncio.open_connection(host, port)` 会在第一个地址上耗尽 15 秒预算、第二个根本没机会试，表现就是"时时通时不通、`[ERR] ... TimeoutError` 刷屏"。现在每个地址独立超时（默认 3 秒）并发连，连败 2 次的 `(域名, IP)` 冷却 10 分钟。实测死地址恰好 3.0s 放弃、活地址 0.2s 连上。**已知边界**：首字节闸管不了吞吐——`models.opencode.ai` 的 2.5MB 目录直连 11.2s，走隧道 19.7~60s+ 且可能中途卡死（mux 一条连接钉在一个节点上，节点慢就整条慢）。
 - **shim 挂了会自动被捞回来**：`HTTPS_PROXY` 永久指向它，所以它就是单点。守护每轮做一次**功能探针**（2026-12-05 起，不再只看端口）：连上 10815 发 `GET http://cfst-shim-health.local/`，shim 在内存里直接回 `200 OK`（不解析、不拨号、不出外网），2 秒内必须有回包；**连续 2 次失败**才判挂起，杀掉无响应的进程后借 `AutoDetect` 重新拉起。重启带节流（`CFST_SHIM_RESTART_GAP` 60 秒冷却、连续 `CFST_SHIM_MAX_RESTARTS` 3 次无效暂停 30 分钟），**不会无限重启**。实测：手动杀掉 shim 后 **25 秒**恢复（`reason=shim-down`）；模拟"端口在听但事件循环卡死"时，两轮探针后自动 `[PROBE]` → `[KILL]` → `[RESTART]` 恢复。另外 shim 自己也有事件循环看门狗：卡死 `CFST_SHIM_LAG_TIMEOUT`（15 秒）会落全线程栈到 `data\shim_proxy.log`（`[LAG]`）再退出(3)，下次再卡直接能看到卡在哪一行。
 - **内存泄露取证**：守护每 `CFST_SHIM_SAMPLE_EVERY`（默认 3）轮把 `python / opencode / xray` 的 WS / Private / 句柄数追加到 `data\resource_sample.csv`（>2MB 轮转）。下次再出现"内存一路涨"，直接看是哪个进程、从哪一刻开始涨，不用事后猜。
+- **长回答不会在 1 分钟左右被掐断（2026-12-10 修）**：症状是校园网下 opencode 的长回答总在约 58~60 秒处中断、`opencode.log` 报 `Connection lost while reading the response: ECONNRESET`，对话越长越明显。根因是 shim 的管道按**单方向**计时（`PIPE_TIMEOUT=60`），而流式回答在生成期"客户端→上游"整段为零字节，于是 60 秒到点自己把连接关了。现在改成按**整条连接**计时：两个方向都没有字节流动超过 `CFST_PIPE_IDLE_TIMEOUT`（默认 300 秒）才回收，一方结束时只做半关闭、另一方向继续跑。真正的死连接仍会被回收（会打 `[IDLE]`），长流不再被误杀。
 
 - **为什么隧道口是 10808、为什么是 mixed**：opencode 是 Bun 编译的原生二进制，`fetch` 认 `HTTPS_PROXY`，但遇到 SOCKS 直接抛 `UnsupportedProxyProtocol`（实测）。而 v2rayN 生成的 inbound 全是 `mixed`（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`），同一端口既说 SOCKS 也说 HTTP，所以**不管当前挂的是 mux 整包配置还是某个普通节点，`127.0.0.1:10808` 都能当 HTTP 代理用**。注意：`Gen-Sub` 里那个 `CFST_LOCAL_HTTP_PORT=10809` 备用口实测**并没有在监听**（v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`，实际只有 10808/10810），别拿它当依赖；另外 shim 的端口也**别贴着 10808 段**——xray 会占 10808/10810/10812 并随 inbound 数量往上漂移，所以默认用 10815。
 - **`NO_PROXY` 一定要设**：opencode 的客户端要访问它自己起的 localhost API，被代理掉之后症状是「模型列表 0 条」，看着像代理把程序搞坏了，其实是内部调用被劫持（踩过）。脚本已带上 `127.0.0.1,localhost,::1` 与内网段。

@@ -36,6 +36,11 @@ Design decisions:
       probe the watchdog uses to tell "listening" from "working";
     * a semaphore caps concurrent connections and DNS answers are cached for
       CFST_DNS_CACHE_TTL seconds.
+- Idleness is judged per connection, not per direction (fixed 2026-12-10):
+  a streaming answer sends nothing client→upstream for the whole generation,
+  so the old per-direction timeout reset long replies ~60 s in. A connection
+  is now reaped only after CFST_PIPE_IDLE_TIMEOUT (300 s) with no byte in
+  either direction, and EOF on one side is forwarded as a proper half-close.
 - On any crash inside handle_client, writes 'CRASH' to shim_crash.log
   and closes the connection cleanly.
 """
@@ -123,7 +128,15 @@ BUCKET_PORTS = {
     'hk-b': _env_int('CFST_TUNNEL_PORT_HK_B', 10828),
 }
 DEFAULT_BUCKET = 'us'
-PIPE_TIMEOUT = 60  # seconds of idle before giving up per direction
+# Seconds to wait for a peer to *start* speaking (request headers, TLS
+# ClientHello). Only used before a stream is established.
+PIPE_TIMEOUT = 60
+# Seconds the WHOLE connection may stay idle (no byte in either direction)
+# before it is reaped. Must be much larger than PIPE_TIMEOUT: a streaming
+# response writes nothing client→upstream for minutes while the upstream keeps
+# sending, and treating that as "idle" is what cut long answers at ~60 s
+# (fixed 2026-12-10, see AGENTS.md bug #13).
+PIPE_IDLE_TIMEOUT = _env_int('CFST_PIPE_IDLE_TIMEOUT', 300)
 DOWNSTREAM_TIMEOUT = 15  # seconds to establish the downstream socket, per path
 
 # Tunnel-health gate. Keep-Mux-Alive.ps1 rewrites data/tunnel_health every round
@@ -145,8 +158,8 @@ ADDR_COOLDOWN        = _env_int('CFST_ADDR_COOLDOWN', 600)
 
 # Resilience knobs (see the module docstring).
 # MAX_CONNECTIONS caps in-flight client handlers; each one can hold buffers for
-# PIPE_TIMEOUT, so an unbounded burst is exactly how the process grew on
-# 2026-12-05. Over the cap the client gets an immediate 503.
+# up to PIPE_IDLE_TIMEOUT, so an unbounded burst is exactly how the process grew
+# on 2026-12-05. Over the cap the client gets an immediate 503.
 MAX_CONNECTIONS   = _env_int('CFST_SHIM_MAX_CONN', 256)
 # How long the event loop may make no progress before the watchdog dumps stacks
 # and exits. 15 s is well above any legitimate disk/console hiccup and well
@@ -665,28 +678,71 @@ async def _connect_downstream(host, port, prefer_tunnel):
 # ── Async bidirectional pipe ──────────────────────────────────────────
 async def pipe(reader_a, writer_a, reader_b, writer_b):
     """
-    Copy bytes bidirectionally between two streams; return as soon as either
-    direction ends (EOF / error / idle timeout), then cancel the other side.
+    Copy bytes bidirectionally until both directions end, or until the
+    connection as a WHOLE has been idle for PIPE_IDLE_TIMEOUT seconds.
 
-    Cancelling the idle side matters: without it a half-closed tunnel would keep
-    the connection alive for the full PIPE_TIMEOUT after the client already left.
+    Why not a per-direction timeout (the old behaviour): a streaming response
+    sends nothing client→upstream for the entire generation while the upstream
+    keeps producing tokens. Treating "this direction is quiet" as "the
+    connection is dead" reset every long answer about 60 s after the request
+    body, which the caller reported as "disconnects every ~1 minute".
+
+    Args:
+        reader_a / writer_a: client side (read from a, write to a).
+        reader_b / writer_b: downstream (tunnel or direct) side.
+    Side effects: heartbeat of activity updates `last_activity`; both writers
+        are closed when the pipe finishes.
     """
+    last_activity = [time.monotonic()]
+
     async def forward(src, dst):
+        """Pump one direction; half-close the peer when this side reaches EOF."""
         try:
             while True:
-                chunk = await asyncio.wait_for(src.read(8192), PIPE_TIMEOUT)
+                # No per-read timeout: idleness is judged for the pair below.
+                chunk = await src.read(8192)
                 if not chunk:
                     break                      # peer closed → normal EOF
+                last_activity[0] = time.monotonic()
                 dst.write(chunk)
                 await dst.drain()
-        except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, OSError):
-            pass                               # idle / dead peer: treat as end of stream
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            return                             # dead peer: end this direction
+        # Normal EOF on one side: signal it to the other side but let the
+        # opposite direction keep running (legitimate TCP half-close).
+        try:
+            if dst.can_write_eof():
+                dst.write_eof()
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+
+    async def monitor():
+        """
+        Wait until both directions are done, reaping the pair when nothing has
+        moved in either direction for PIPE_IDLE_TIMEOUT.
+
+        Returns 'closed' when both directions finished, 'idle' when reaped.
+        Polling every 15 s keeps the idle check cheap; FIRST_COMPLETED makes
+        normal closure immediate instead of waiting for the next tick.
+        """
+        pending = {t1, t2}
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, timeout=15, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not pending:
+                return 'closed'
+            idle = time.monotonic() - last_activity[0]
+            if idle >= PIPE_IDLE_TIMEOUT:
+                write_log(f'[IDLE] 连接双向空闲 {int(idle)}s，回收')
+                return 'idle'
+        return 'closed'
 
     t1 = asyncio.create_task(forward(reader_a, writer_b))
     t2 = asyncio.create_task(forward(reader_b, writer_a))
 
     try:
-        await asyncio.wait([t1, t2], return_when=asyncio.FIRST_COMPLETED)
+        await monitor()
     finally:
         for t in (t1, t2):
             if not t.done():
@@ -727,10 +783,11 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port):
     connection.
 
     Why this exists: a dead-but-listening tunnel accepts CONNECT (200) and then
-    swallows everything. Plain pipe() only gives up after PIPE_TIMEOUT (60s),
-    which is longer than the caller's own timeout, so the request is lost before
-    we ever notice. Buffering the first block is safe because for TLS the client
-    speaks first — the bytes can be replayed on a fresh socket.
+    swallows everything. Plain pipe() would not reap the pair until
+    PIPE_IDLE_TIMEOUT (5 min), far longer than the caller's own timeout, so the
+    request is lost before we ever notice. Buffering the first block is safe
+    because for TLS the client speaks first — the bytes can be replayed on a
+    fresh socket.
     """
     try:
         first = await asyncio.wait_for(client_r.read(8192), PIPE_TIMEOUT)
@@ -828,10 +885,10 @@ async def handle_client(reader, writer):
     Connection entry point: enforce the concurrency cap, then run the handler.
 
     Without a cap a burst (VSCode opens 13 sockets at once, then a browser)
-    leaves dozens of handlers alive for up to PIPE_TIMEOUT each, every one
+    leaves dozens of handlers alive for up to PIPE_IDLE_TIMEOUT each, every one
     holding read/write buffers — the shape of the memory growth seen on
     2026-12-05. Over the cap the client gets an immediate 503 instead of a
-    60 s stall that looks like a hang.
+    stall that looks like a hang.
     """
     if _conn_sem is None:
         await _handle_client(reader, writer)
