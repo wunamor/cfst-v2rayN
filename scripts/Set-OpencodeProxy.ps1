@@ -326,11 +326,32 @@ switch ($Action) {
       exit 2
     }
 
-    $changed = $false
-    if ($wantMode -ne $curMode) { Write-Mode $wantMode; $changed = $true; Write-Host "[RUN] proxy_mode = $wantMode" }
-
+    # 手动锁定（2026-12-11）：data\proxy_manual 存在时不自动改 proxy_mode。
+    # 起因是校园网下 quota 桶 hk-a 整天没被测过（tunnel_health 停在 08:02 paused us），
+    # 健康闸 fail-open，于是每条新连接都先等 8s 首字节超时才回退直连。用户手动固化
+    # direct 后，断网重连/换 SSID 不该再把它改回 proxy。要恢复自动切换：删掉该文件。
     # 只有首次（或值不对）才动环境变量；动了就要重启一次服务
     $envChanged = Ensure-ProxyEnv
+
+    # 手动锁定（2026-12-11）：data\proxy_manual 存在时不自动改 proxy_mode。
+    # 起因是校园网下 quota 桶 hk-a 整天没被测过（tunnel_health 停在 08:02 paused us），
+    # 健康闸 fail-open，于是每条新连接都先等 8s 首字节超时才回退直连。用户手动固化
+    # direct 后，断网重连/换 SSID 不该再把它改回 proxy。要恢复自动切换：删掉该文件。
+    $manualFile = Join-Path $ProjectRoot 'data\proxy_manual'
+    if (Test-Path $manualFile) {
+      Write-Host ("[MANUAL] skip auto-switch (proxy_manual present) → keep {0}" -f $curMode)
+      if ($envChanged) {
+        if ($NoRestart -or -not $restartEnabled) {
+          Write-Host '[NEXT] 已跳过重启：需手动重启 opencode 后台服务才生效'
+        } else {
+          Write-Host ("[RESTART] opencode 后台服务：{0}" -f (Restart-OpencodeService))
+        }
+      }
+      exit 0
+    }
+
+    $changed = $false
+    if ($wantMode -ne $curMode) { Write-Mode $wantMode; $changed = $true; Write-Host "[RUN] proxy_mode = $wantMode" }
 
     if (-not $changed -and -not $envChanged) {
       Write-Host '[OK] 状态一致，无需变更（幂等，不写文件、不重启）'

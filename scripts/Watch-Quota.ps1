@@ -23,6 +23,8 @@
 #   2. 若目标桶是香港：确保/重启本地香港隧道（scripts\Start-TunnelHK.ps1 -Restart）
 #   3. 发 1 条 `opencode run` 最小请求自证（走 shim，自然走新桶）
 #   4. 探针失败 -> 回滚到上一个桶，记 [ABORT]，冷却 10 分钟；
+#   5. 无论成败，把 data\shim_recycle 序号 +1（10 分钟最多 3 次）：shim 会断开
+#      所有已建立连接，客户端重连后才会用上新的出口——老连接不会自己迁移。
 #      成功 -> 记 [SWITCH]，清空偏移到文件末尾（探针自身产生的日志不重复触发）
 #
 # 单实例：互斥量 Local\CFST-QuotaWatch，重复启动直接退出。
@@ -51,6 +53,12 @@ if (Test-Path $envFile) {
 $logFile = Join-Path $ProjectRoot 'data\quota_watch.log'
 $quotaFile = Join-Path $ProjectRoot 'data\quota_active'
 $modeFile = Join-Path $ProjectRoot 'data\proxy_mode'
+$healthFile = Join-Path $ProjectRoot 'data\tunnel_health'
+$recycleFile = Join-Path $ProjectRoot 'data\shim_recycle'
+$recycleHistFile = Join-Path $ProjectRoot 'data\shim_recycle.hist'
+$RecycleEnabled = ($env:CFST_SHIM_RECYCLE -ne '0')
+$RecycleMaxPer10Min = 3
+$shimLogFile = Join-Path $ProjectRoot 'data\shim_proxy.log'
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
 function Write-Log([string]$Message) {
@@ -89,6 +97,14 @@ if ([string]::IsNullOrWhiteSpace($OpenCodeLog)) {
 $BucketOrder = @('us')
 if ($HkEnabled) { $BucketOrder += @('hk-a', 'hk-b') }
 
+# 每个桶的本地隧道口（必须与 Proxy-Shim.py 的 BUCKET_PORTS 一致）。
+# 有了它，"这个桶到底通不通、出口是谁"就能直接问，不再靠心跳日志间接推断。
+$BucketPorts = @{
+  'us'   = Get-IntEnv 'CFST_TUNNEL_PORT' 10808
+  'hk-a' = Get-IntEnv 'CFST_TUNNEL_PORT_HK_A' 10818
+  'hk-b' = Get-IntEnv 'CFST_TUNNEL_PORT_HK_B' 10828
+}
+
 function Get-ActiveBucket {
   try {
     if (Test-Path $quotaFile) {
@@ -103,10 +119,64 @@ function Set-ActiveBucket([string]$Bucket) {
   [System.IO.File]::WriteAllText($quotaFile, $Bucket, $utf8NoBom)
 }
 
-function Get-NextBucket([string]$Current) {
+# 把 data\shim_recycle 的序号 +1，通知 shim 断开所有已建立连接（客户端会自动重连）。
+# 为什么需要：shim 逐连接决定出口，切桶后老连接不会自己迁移——探针是新进程所以
+# 看起来"切换成功"，而用户窗口的老连接还钉在旧出口上，继续复用同一个 429。
+# 防抖：10 分钟内最多 3 次，避免真·日额度用完后无限重连。
+function Invoke-ShimRecycle([string]$Reason) {
+  if (-not $RecycleEnabled) {
+    Write-Log '[RECYCLE] 已禁用（CFST_SHIM_RECYCLE=0），跳过回收'
+    return $false
+  }
+  try {
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $hist = @()
+    if (Test-Path $recycleHistFile) {
+      $hist = @(([System.IO.File]::ReadAllText($recycleHistFile)) -split "`n" |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -match '^\d+$' } |
+        ForEach-Object { [long]$_ } |
+        Where-Object { ($now - $_) -le 600 -and ($now - $_) -ge 0 })
+    }
+    if ($hist.Count -ge $RecycleMaxPer10Min) {
+      Write-Log ("[RECYCLE] 10 分钟内已回收 {0} 次，跳过（{1}）" -f $hist.Count, $Reason)
+      return $false
+    }
+    $seq = 0
+    if (Test-Path $recycleFile) {
+      $raw = ([System.IO.File]::ReadAllText($recycleFile)).Trim()
+      if ($raw -match '^\d+$') { $seq = [int]$raw }
+    }
+    $seq++
+    [System.IO.File]::WriteAllText($recycleFile, [string]$seq, $utf8NoBom)
+    $hist += $now
+    [System.IO.File]::WriteAllText($recycleHistFile, ($hist -join "`n"), $utf8NoBom)
+    Write-Log ("[RECYCLE] 序号 -> {0}（{1}），shim 将在 5s 内断开已建立连接" -f $seq, $Reason)
+    return $true
+  } catch {
+    Write-Log ("[WARN] 写回收序号失败：{0}" -f $_.Exception.Message)
+    return $false
+  }
+}
+
+# 取下一个桶，跳过本轮探针已失败的桶（$Skip 里有的）。全部跳过时返回 $null。
+# 为什么需要跳过：失败后会回滚到 prev，若不跳过，下次又从上一次的位置算出同一个桶，
+# 表现为「永远只试 hk-a」，hk-b 永远轮不到（2026-12-13 实测日志）。
+function Get-NextBucket([string]$Current, [hashtable]$Skip) {
   $idx = [Array]::IndexOf($BucketOrder, $Current)
-  if ($idx -lt 0) { $idx = 0 }
-  return $BucketOrder[($idx + 1) % $BucketOrder.Count]
+  if ($idx -lt 0) { $idx = -1 }
+  for ($i = 1; $i -le $BucketOrder.Count; $i++) {
+    $cand = $BucketOrder[($idx + $i) % $BucketOrder.Count]
+    if (-not $Skip -or -not $Skip.ContainsKey($cand)) { return $cand }
+  }
+  return $null
+}
+
+# 冷却时长：本轮还有没试过的桶 -> 30s 短冷却尽快轮到它；全试过了 -> 600s 长冷却等额度刷新。
+function Get-AbortCooldown {
+  $untried = @($BucketOrder | Where-Object { -not $script:failedBuckets.ContainsKey($_) }).Count
+  if ($untried -gt 1) { return 30 }
+  return $CooldownSec
 }
 
 function Test-TunnelInUse {
@@ -117,15 +187,90 @@ function Test-TunnelInUse {
   } catch { return $true }
 }
 
+# 以下三个函数取代了 2026-12-11 的 Test-HealthTracking 硬跳过：那个守卫在心跳因
+# 切网抖动暂停时会把唯一的自救路径关掉（20:22 / 20:23 两次额度错误都只回收没切桶）。
+# 现在的判据是"隧道口在不在监听 + 出口 IP 是谁 + 探针期间请求实际走了哪条路"。
+
+# 该桶的本地隧道口在监听吗 —— 这是"能不能切过去"的硬判据（便宜且稳定）。
+function Test-PortListening([int]$Port) {
+  if (-not $Port) { return $false }
+  try { return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) }
+  catch { return $false }
+}
+
+# 该桶的出口 IP 是谁。直接 curl 走那个隧道口问 cloudflare，不依赖心跳、也不依赖
+# opencode 额度。**两次各 10 秒**：一次抖动就否掉整个候选是错的——2026-12-13 20:41:59
+# 就这么把当时其实可用的 hk-a 误判成"取不到出口 IP"而 [ABORT]。
+# 取不到只降级成警告，真正的判定交给探针之后的 shim 日志归因。
+function Get-BucketEgress([string]$Bucket) {
+  $port = $BucketPorts[$Bucket]
+  if (-not $port) { return '' }
+  for ($try = 1; $try -le 2; $try++) {
+    try {
+      $txt = & curl.exe --proxy ('http://127.0.0.1:{0}' -f $port) --max-time 10 -s `
+            https://www.cloudflare.com/cdn-cgi/trace 2>$null
+      $line = @($txt | Where-Object { $_ -like 'ip=*' } | Select-Object -First 1)
+      if ($line) { return (([string]$line) -replace '^ip=', '').Trim() }
+    } catch { }
+  }
+  return ''
+}
+
+# 窗口内 opencode.ai 的连接实际走了哪条路（读 shim 日志，不猜）。
+# 用于判断探针结果能不能归因到目标桶：闸门/熔断把连接推去直连时，
+# 429 是直连出口的额度，不能算到目标桶头上。
+function Get-ShimPathSince([datetime]$Since, [string]$Bucket) {
+  $r = @{ tunnel = 0; direct = 0 }
+  try {
+    if (-not (Test-Path $shimLogFile)) { return $r }
+    $lines = Get-Content $shimLogFile -Encoding UTF8 -Tail 400 -ErrorAction SilentlyContinue
+    foreach ($l in $lines) {
+      if ($l -notmatch 'opencode\.ai:443') { continue }
+      $m = [regex]::Match($l, '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
+      if (-not $m.Success) { continue }
+      try { $ts = [datetime]::ParseExact($m.Groups[1].Value, 'yyyy-MM-dd HH:mm:ss', $null) }
+      catch { continue }
+      if ($ts -lt $Since) { continue }
+      if ($l -notmatch ('bucket=' + [regex]::Escape($Bucket))) { continue }
+      if ($l -match '\[proxy\]|\[direct->proxy\]') { $r.tunnel += 1 }
+      elseif ($l -match '\[gate->direct\]|\[break->direct\]|\[direct\]|\[fallback->direct\]') { $r.direct += 1 }
+    }
+  } catch { }
+  return $r
+}
+
+# 心跳是否正在「测这个桶」（只用来打警告，不再当跳过切换的理由）
+function Test-HealthTracking([string]$Bucket) {
+  try {
+    if (-not (Test-Path $healthFile)) { return $false }
+    $parts = ([System.IO.File]::ReadAllText($healthFile)).Trim() -split '\s+'
+    if ($parts.Count -lt 6) { return $false }
+    $epoch = [long]$parts[0]
+    $state = $parts[4]
+    $hbucket = $parts[5]
+    if (([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $epoch) -gt 600) { return $false }
+    return ($state -eq 'running' -and $hbucket -eq $Bucket)
+  } catch { return $false }
+}
+
 # ---- 香港隧道：切换前确保实例在跑，并且跑的是最新配置 ----
-function Ensure-HkTunnel {
+function Ensure-HkTunnel([string]$Bucket) {
   $script = Join-Path $PSScriptRoot 'Start-TunnelHK.ps1'
   if (-not (Test-Path $script)) {
     Write-Log '[WARN] 找不到 Start-TunnelHK.ps1，无法启动香港隧道'
     return $false
   }
+  # 已经在监听就别重启。重启会把会话全部推倒重来，紧跟其后的探针撞上冷启动的
+  # 首字节超时 —— 2026-12-13 20:45:37 切到 hk-a 后日志连着三条
+  # `[FIRSTBYTE] 隧道 5s 无响应 → 直连重试`，探针因此报"新桶仍然额度耗尽"，
+  # 把好桶误判成死亡。换血后的新 IP 由 Keep-Mux-Alive 的漂移检测负责重启，
+  # 不在这里顺手做。
+  $port = $BucketPorts[$Bucket]
+  if (Test-PortListening $port) {
+    Write-Log ("[INFO] 桶 {0} 的隧道口 {1} 已在监听，不重启" -f $Bucket, $port)
+    return $true
+  }
   try {
-    # -Restart 保证换血后的新 IP 生效（切换本身就要付这 30 次握手，不算额外开销）
     $p = Start-Process -FilePath 'powershell.exe' `
       -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '" -Restart') `
       -WindowStyle Hidden -PassThru
@@ -255,9 +400,11 @@ function Get-LogEnd([string]$Path) {
 if ($Status) {
   Write-Host ''
   Write-Host ("日志     : {0}  exists={1}  size={2}" -f $OpenCodeLog, (Test-Path $OpenCodeLog), (Get-LogEnd $OpenCodeLog))
-  Write-Host ("当前桶   : {0}" -f (Get-ActiveBucket))
+  $cur = Get-ActiveBucket
+  Write-Host ("当前桶   : {0}  出口={1}  隧道口={2}" -f $cur, (Get-BucketEgress $cur), $BucketPorts[$cur])
   Write-Host ("桶顺序   : {0}" -f ($BucketOrder -join ' -> '))
   Write-Host ("proxy模式: {0}" -f $(try { ([System.IO.File]::ReadAllText($modeFile)).Trim() } catch { '?' }))
+  Write-Host ("回收序号 : {0}" -f $(if (Test-Path $recycleFile) { ([System.IO.File]::ReadAllText($recycleFile)).Trim() } else { '(未创建)' }))
   Write-Host ("探针模型 : {0}（超时 {1}s）" -f $Model, $ProbeTimeout)
   Write-Host ("间隔     : {0}s  香港隧道启用: {1}" -f $Interval, $HkEnabled)
   exit 0
@@ -287,6 +434,10 @@ $offset = Get-LogEnd $OpenCodeLog
 $pending = ''
 $lastSwitchAt = [datetime]::MinValue
 $lastAbortAt = [datetime]::MinValue
+
+# 本轮探针失败过的桶。切到别的桶成功、或有人手动改 quota_active 时清空，重新给每个桶机会。
+$failedBuckets = @{}
+$lastBucketObserved = Get-ActiveBucket
 Write-Log ("[START] interval=${Interval}s model=$Model probe_timeout=${ProbeTimeout}s bucket=$(Get-ActiveBucket) log=$OpenCodeLog offset=$offset")
 
 try {
@@ -295,43 +446,106 @@ try {
     $offset = $delta.Offset
     $pending = $delta.Pending
 
+    # 外部（手动）改了 quota_active：当作一次新的尝试，清空本轮失败记录
+    $observed = Get-ActiveBucket
+    if ($observed -ne $lastBucketObserved) {
+      $failedBuckets.Clear()
+      $lastBucketObserved = $observed
+    }
+
     if ($delta.Matched) {
+      # 本轮的回收理由；分支里赋值，链尾统一执行一次（避免重复回收）
+      $recycleReason = $null
       if (-not (Test-TunnelInUse)) {
         Write-Log '[SKIP] 检测到额度耗尽，但 proxy_mode=direct（热点直连，不走隧道），不切换'
-      } elseif (((Get-Date) - $lastAbortAt).TotalSeconds -lt $CooldownSec) {
-        Write-Log ("[SKIP] 检测到额度耗尽，但探针失败冷却中（剩余 {0}s）" -f [int]($CooldownSec - ((Get-Date) - $lastAbortAt).TotalSeconds))
+        $recycleReason = '直连模式下的额度错误'
+      } elseif (((Get-Date) - $lastAbortAt).TotalSeconds -lt (Get-AbortCooldown)) {
+        Write-Log ("[SKIP] 检测到额度耗尽，但探针失败冷却中（剩余 {0}s）" -f [int]((Get-AbortCooldown) - ((Get-Date) - $lastAbortAt).TotalSeconds))
       } elseif (((Get-Date) - $lastSwitchAt).TotalSeconds -lt 60) {
         Write-Log '[SKIP] 刚切换过（60s 内），忽略重复的额度错误'
       } else {
         $prev = Get-ActiveBucket
-        $next = Get-NextBucket $prev
-        Write-Log ("[TRIGGER] 额度耗尽：{0} -> {1}，开始切换" -f $prev, $next)
+        $next = Get-NextBucket $prev $failedBuckets
 
-        $tunnelOk = $true
-        if ($next -ne 'us') {
-          $tunnelOk = Ensure-HkTunnel
-          if (-not $tunnelOk) { Write-Log ("[WARN] 香港隧道不可用，仍尝试 {0}（探针会自证）" -f $next) }
+        # 2026-12-13：这里原来直接 [SKIP]（心跳暂停时不切桶），结果把唯一的自救路径
+        # 关掉了——切网抖动让心跳停在 paused，之后每次额度错误都只回收不切桶。
+        # 现在照切，只是把归因从"看心跳"改成"看出口 IP + 核对 shim 日志"。
+        if (-not (Test-HealthTracking $prev)) {
+          Write-Log ("[WARN] 心跳未在测当前桶 {0}（配置不是 CFST-AUTO-mux 或心跳暂停），仍继续切换；探针结果按 shim 日志归因" -f $prev)
         }
 
-        Set-ActiveBucket $next
-        Write-Log ("[SWITCH] data\quota_active = {0}（等待 3s 让 shim/心跳跟上）" -f $next)
-        Start-Sleep -Seconds 3
-
-        $probe = Invoke-QuotaProbe
-        # 探针自身会写日志（可能包含额度错误），统一跳到文件末尾，避免自我触发
-        $offset = Get-LogEnd $OpenCodeLog
-        $pending = ''
-
-        if ($probe.Ok) {
-          $lastSwitchAt = Get-Date
-          Write-Log ("[OK] 切到 {0} 成功（{1}）" -f $next, $probe.Reason)
-        } else {
-          # 回滚：探针失败不一定是额度问题（网络抖动等），回到上一个桶更保守
-          Set-ActiveBucket $prev
+        if (-not $next) {
+          # 所有候选桶本轮都探针失败：清空记录，进长冷却，之后从第一个桶重新试（额度可能按天刷新）
+          $failedBuckets.Clear()
           $lastAbortAt = Get-Date
-          Write-Log ("[ABORT] 切到 {0} 失败（{1}），已回滚到 {2}，冷却 {3}s" -f $next, $probe.Reason, $prev, $CooldownSec)
+          Write-Log ("[ABORT] 所有桶本轮都探针失败（{0}），清空记录，冷却 {1}s 后从头再试" -f ($BucketOrder -join '/'), $CooldownSec)
+          $recycleReason = '所有桶本轮都失败'
+        } else {
+          Write-Log ("[TRIGGER] 额度耗尽：{0} -> {1}，开始切换" -f $prev, $next)
+          # 硬判据：目标桶的隧道口必须在监听。出口 IP 拿不到只降级为警告
+          # （Get-BucketEgress 已重试 2 次），最终由探针之后的 shim 日志归因定生死。
+          $nextPort = $BucketPorts[$next]
+          if (-not (Test-PortListening $nextPort)) {
+            $failedBuckets[$next] = Get-Date
+            $lastAbortAt = Get-Date
+            Write-Log ("[ABORT] 桶 {0} 的隧道口 {1} 没在监听，跳过这个候选，冷却 {2}s" -f $next, $nextPort, (Get-AbortCooldown))
+            $recycleReason = "目标桶 $next 隧道口未监听"
+          } else {
+            $nextEgress = Get-BucketEgress $next
+            if ($nextEgress) {
+              Write-Log ("[EGRESS] 桶 {0} 出口 = {1}（隧道口 {2}）" -f $next, $nextEgress, $nextPort)
+            } else {
+              Write-Log ("[WARN] 桶 {0} 取不到出口 IP（隧道口 {1} 在监听），仍继续切换，靠 shim 日志归因" -f $next, $nextPort)
+            }
+
+            if ($next -ne 'us') {
+              $tunnelOk = Ensure-HkTunnel $next
+              if (-not $tunnelOk) { Write-Log ("[WARN] 香港隧道不可用，仍尝试 {0}（探针会自证）" -f $next) }
+            }
+
+            Set-ActiveBucket $next
+            $lastBucketObserved = $next
+            Write-Log ("[SWITCH] data\quota_active = {0}（等待 3s 让 shim/心跳跟上）" -f $next)
+            Start-Sleep -Seconds 3
+
+            $probeStarted = Get-Date
+            $probe = Invoke-QuotaProbe
+            # 探针自身会写日志（可能包含额度错误），统一跳到文件末尾，避免自我触发
+            $offset = Get-LogEnd $OpenCodeLog
+            $pending = ''
+            # 归因核对：探针期间 opencode.ai 到底走没走目标桶的隧道
+            $path = Get-ShimPathSince $probeStarted $next
+            $attributed = ($path.tunnel -gt 0)
+            Write-Log ("[PATH] 探针期间 bucket={0} 经隧道 {1} 条 / 走直连 {2} 条" -f $next, $path.tunnel, $path.direct)
+
+            if ($probe.Ok) {
+              $lastSwitchAt = Get-Date
+              $failedBuckets.Clear()
+              Write-Log ("[OK] 切到 {0} 成功（{1}，出口 {2}）" -f $next, $probe.Reason, (Get-BucketEgress $next))
+              $recycleReason = "已切到 $next，断开旧连接让它生效"
+            } elseif (-not $attributed) {
+              # 探针失败但请求根本没走到目标桶（闸门推了直连 / 熔断中）：
+              # 这个 429 是直连出口的，**不能判目标桶死亡**，否则好桶会被永久拉黑。
+              Set-ActiveBucket $prev
+              $lastBucketObserved = $prev
+              $lastAbortAt = Get-Date
+              Write-Log ("[WARN] 切到 {0} 失败但不可归因（探针没走成隧道），不拉黑该桶，回滚到 {1}，冷却 {2}s" -f $next, $prev, (Get-AbortCooldown))
+              $recycleReason = "不可归因的额度错误，回滚到 $prev"
+            } else {
+              # 回滚到上一个桶（探针失败也可能是网络抖动），同时把失败桶记进本轮黑名单，
+              # 下一次轮换才会跳过它去试下一个候选（hk-a 废 -> hk-b），不再原地重试同一个。
+              Set-ActiveBucket $prev
+              $lastBucketObserved = $prev
+              $failedBuckets[$next] = Get-Date
+              $lastAbortAt = Get-Date
+              Write-Log ("[ABORT] 切到 {0} 失败（{1}），已回滚到 {2}，冷却 {3}s" -f $next, $probe.Reason, $prev, (Get-AbortCooldown))
+              $recycleReason = "切桶失败已回滚到 $prev，换个出口重连"
+            }
+          }
         }
       }
+
+      if ($recycleReason) { Invoke-ShimRecycle $recycleReason | Out-Null }
     }
 
     if ($Once) { break }

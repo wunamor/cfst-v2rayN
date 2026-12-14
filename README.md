@@ -68,8 +68,12 @@ Copy-Item .env.example .env
 | `CFST_PROXY_SHIM_PORT` | `Proxy-Shim.py` 的监听端口，也就是 `HTTPS_PROXY` **永久指向**的端口。别贴着 xray 的端口段（实测它占 10808/10810/10812 且会随 inbound 数量漂移） | `10815` |
 | `CFST_TUNNEL_PORT` | shim 在 `proxy` 模式下转发到的隧道入口（v2rayN 的 mixed 口） | `10808` |
 | `CFST_TUNNEL_HEALTH_MIN_RATE` | **健康门控**：心跳快照里成功率低于此值时，shim 直接把连接走直连（隧道"活着但不干活"的兜底） | `0.8` |
-| `CFST_TUNNEL_HEALTH_MAX_AGE` | 健康快照超过这么多秒没刷新就当作"没在测"，退回只看端口的老行为（心跳暂停/刚启动时用） | `60` |
-| `CFST_TUNNEL_FIRSTBYTE_TIMEOUT` | **首字节兜底**：CONNECT 通了但这么多秒内上游一个字节都不回，就断开改直连并重放首包（只对 443 的 CONNECT 生效） | `8` |
+| `CFST_TUNNEL_HEALTH_MAX_AGE` | 健康快照超过这么多秒没刷新就当作"没在测"（2026-12-11 起闸门 fail-closed，见下一行） | `60` |
+| `CFST_HEALTH_MAX_AGE_MIN` | **闸门判"未知"的分钟数**：快照缺失 / 桶名与 `quota_active` 不符 / `paused` / 超过这么多分钟没更新 → 直接走直连，并在后台做一次真实探测。旧的 fail-open 让"心跳整天没测 hk-a"变成"每个新连接先等 8 秒" | `10` |
+| `CFST_TUNNEL_FIRSTBYTE_TIMEOUT` | **首字节兜底**：CONNECT 通了但这么多秒内上游一个字节都不回，就断开改直连并重放首包（只对 443 的 CONNECT 生效）。2026-12-11 从 8 收紧到 2 | `2` |
+| `CFST_TUNNEL_CONNECT_TIMEOUT` | **本地代理 CONNECT 预算**（秒）：xray 卡死时别让它吃掉 `DOWNSTREAM_TIMEOUT` 的 15 秒 | `3` |
+| `CFST_TUNNEL_BREAK_AFTER` | **桶级熔断**：同一桶连续这么多次首字节超时就熔断它（只有首字节超时计数，成功清零） | `3` |
+| `CFST_TUNNEL_BREAK_SECONDS` | 熔断冷却秒数；结束后只放 1 条连接做半开探测。**桶级、不全局**——校园网直连部分 Cloudflare 站点会黑洞（历史 Bug #9） | `300` |
 | `CFST_ADDR_CONNECT_TIMEOUT` | **直连地址并发竞速**：每个解析出的地址单独超时（CF 域名常返回多个 A/AAAA，其中一个是黑洞；旧实现按 DNS 顺序试，第一个死地址就吃掉全部 15 秒） | `3.0` |
 | `CFST_ADDR_RESOLVE_TIMEOUT` | 域名解析超时（秒），避免 DNS 卡住拖死整条连接 | `5.0` |
 | `CFST_ADDR_COOLDOWN` | 坏地址记忆期（秒）：同一 `(域名, IP)` 连败 2 次后，这段时间内排到最后再试 | `600` |
@@ -416,6 +420,7 @@ Get-Content data\mux_health.log -Tail 20
 - **shim 挂了会自动被捞回来**：`HTTPS_PROXY` 永久指向它，所以它就是单点。守护每轮做一次**功能探针**（2026-12-05 起，不再只看端口）：连上 10815 发 `GET http://cfst-shim-health.local/`，shim 在内存里直接回 `200 OK`（不解析、不拨号、不出外网），2 秒内必须有回包；**连续 2 次失败**才判挂起，杀掉无响应的进程后借 `AutoDetect` 重新拉起。重启带节流（`CFST_SHIM_RESTART_GAP` 60 秒冷却、连续 `CFST_SHIM_MAX_RESTARTS` 3 次无效暂停 30 分钟），**不会无限重启**。实测：手动杀掉 shim 后 **25 秒**恢复（`reason=shim-down`）；模拟"端口在听但事件循环卡死"时，两轮探针后自动 `[PROBE]` → `[KILL]` → `[RESTART]` 恢复。另外 shim 自己也有事件循环看门狗：卡死 `CFST_SHIM_LAG_TIMEOUT`（15 秒）会落全线程栈到 `data\shim_proxy.log`（`[LAG]`）再退出(3)，下次再卡直接能看到卡在哪一行。
 - **内存泄露取证**：守护每 `CFST_SHIM_SAMPLE_EVERY`（默认 3）轮把 `python / opencode / xray` 的 WS / Private / 句柄数追加到 `data\resource_sample.csv`（>2MB 轮转）。下次再出现"内存一路涨"，直接看是哪个进程、从哪一刻开始涨，不用事后猜。
 - **长回答不会在 1 分钟左右被掐断（2026-12-10 修）**：症状是校园网下 opencode 的长回答总在约 58~60 秒处中断、`opencode.log` 报 `Connection lost while reading the response: ECONNRESET`，对话越长越明显。根因是 shim 的管道按**单方向**计时（`PIPE_TIMEOUT=60`），而流式回答在生成期"客户端→上游"整段为零字节，于是 60 秒到点自己把连接关了。现在改成按**整条连接**计时：两个方向都没有字节流动超过 `CFST_PIPE_IDLE_TIMEOUT`（默认 300 秒）才回收，一方结束时只做半关闭、另一方向继续跑。真正的死连接仍会被回收（会打 `[IDLE]`），长流不再被误杀。
+- **程序启动不再莫名卡 8 秒（2026-12-11 修）**：症状是 Obsidian / Foxit / VS Code 等**首次启动卡 10~25 秒**，再次打开就正常；`data\shim_proxy.log` 里 `[FIRSTBYTE] … 隧道 8s 无响应 → 直连重试` 一天刷出上百条。根因是健康闸 **fail-open**：`quota_active=hk-a` 而 `tunnel_health` 一整天停在 `paused us`（心跳在等 10818 起来），闸门判"未知"后仍然放行隧道，于是每条新连接先等 8 秒首字节才回退直连。现在三处同时收紧：(1) 闸门改 **fail-closed**——未知/过期/桶不符/暂停一律先走直连，并在后台做一次真实 TLS 探测；(2) **桶级熔断**——同一桶连续 3 次首字节超时就冷却 300 秒、结束后半开探测一次，只由首字节超时计数，绝不全局一刀切；(3) 首字节预算 8→2 秒、本地 CONNECT 预算 3 秒。**手动锁定**：`data\proxy_manual` 存在时 AutoDetect 不再按 SSID 改写 `proxy_mode`（日志 `[MANUAL]`），删掉该文件即恢复自动切换。
 
 - **为什么隧道口是 10808、为什么是 mixed**：opencode 是 Bun 编译的原生二进制，`fetch` 认 `HTTPS_PROXY`，但遇到 SOCKS 直接抛 `UnsupportedProxyProtocol`（实测）。而 v2rayN 生成的 inbound 全是 `mixed`（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`），同一端口既说 SOCKS 也说 HTTP，所以**不管当前挂的是 mux 整包配置还是某个普通节点，`127.0.0.1:10808` 都能当 HTTP 代理用**。注意：`Gen-Sub` 里那个 `CFST_LOCAL_HTTP_PORT=10809` 备用口实测**并没有在监听**（v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`，实际只有 10808/10810），别拿它当依赖；另外 shim 的端口也**别贴着 10808 段**——xray 会占 10808/10810/10812 并随 inbound 数量往上漂移，所以默认用 10815。
 - **`NO_PROXY` 一定要设**：opencode 的客户端要访问它自己起的 localhost API，被代理掉之后症状是「模型列表 0 条」，看着像代理把程序搞坏了，其实是内部调用被劫持（踩过）。脚本已带上 `127.0.0.1,localhost,::1` 与内网段。

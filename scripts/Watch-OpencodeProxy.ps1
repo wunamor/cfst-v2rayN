@@ -107,6 +107,13 @@ if (-not $hasLock) {
 
 $child = Join-Path $PSScriptRoot 'Set-OpencodeProxy.ps1'
 $lastNet = $null
+# 网络身份去抖（2026-12-13）：见 AGENTS.md bug #15。新名字要连续读到这么多次才动手
+$ConfirmSamples = 2
+# 两次真实切换之间的最小间隔（秒）。冷却期内只记 [HOLD]
+$ChangeHoldSec = 120
+$pendingNet = ''
+$pendingCount = 0
+$lastSwitchAt = [datetime]::MinValue
 $retryPending = $false
 $nextRetry = [datetime]::MinValue
 
@@ -298,7 +305,9 @@ $SampleEvery = Get-IntEnv 'CFST_SHIM_SAMPLE_EVERY' 3   # 每 N 轮采一次资�
 $lastGiveUpLog = [datetime]::MinValue
 $lastCoolLog = [datetime]::MinValue
 
-Write-WatchLog ("[START] 间隔 {0}s，校园 SSID={1}，每轮功能探针 127.0.0.1:{2}" -f $Interval, $(if ($env:CFST_OPENCODE_CAMPUS_SSID) { $env:CFST_OPENCODE_CAMPUS_SSID } else { 'ZJPU-WLAN（默认）' }), $ShimPort)
+$ConfirmSamples = Get-IntEnv 'CFST_NET_CONFIRM_SAMPLES' $ConfirmSamples
+$ChangeHoldSec = Get-IntEnv 'CFST_NET_CHANGE_HOLD' $ChangeHoldSec
+Write-WatchLog ("[START] 间隔 {0}s，校园 SSID={1}，每轮功能探针 127.0.0.1:{2}，身份确认 {3} 次/切换冷却 {4}s" -f $Interval, $(if ($env:CFST_OPENCODE_CAMPUS_SSID) { $env:CFST_OPENCODE_CAMPUS_SSID } else { 'ZJPU-WLAN（默认）' }), $ShimPort, $ConfirmSamples, $ChangeHoldSec)
 
 while ($true) {
   $name = Get-NetworkName
@@ -308,9 +317,27 @@ while ($true) {
 
   $needRun = $false
   $reason = ''
-  if ($name -ne $lastNet) {
-    $needRun = $true
-    $reason = 'net-change'
+  if ($name -match '未识别|Unidentified') {
+    # 未识别的网络 = Windows 漫游/认证中的瞬时状态，不是网络身份。
+    # 以前它被当成'非校园' → 写 direct，把隧道关掉（20:22:56 就是这一条）
+    $pendingCount = 0
+  } elseif ($name -and $name -ne $lastNet) {
+    # 同一个新名字连续第 N 次读到才计数；读到别的（或空）就重新开始
+    if ($name -eq $pendingNet) { $pendingCount++ } else { $pendingNet = $name; $pendingCount = 1 }
+    # 先算 double 再夹到 [0, ChangeHoldSec]，最后才转 int：
+    # 直接 [int](...) 在 $lastSwitchAt 还是初始哨兵值时会得到 -6.4e10 秒，
+    # PowerShell 抛 InvalidCastIConvertible 并**打死守护**（2026-12-13 踩过）
+    $holdSec = $ChangeHoldSec - ($now - $lastSwitchAt).TotalSeconds
+    if ($holdSec -lt 0) { $holdSec = 0 }
+    if ($holdSec -gt $ChangeHoldSec) { $holdSec = $ChangeHoldSec }
+    $holdLeft = [int]$holdSec
+    if ($pendingCount -ge $ConfirmSamples -and $holdLeft -le 0) {
+      $needRun = $true
+      $reason = 'net-change'
+    } elseif ($pendingCount -eq 1 -or $holdLeft -le 0) {
+      # 只在第一次看到新名字、或样本够了但还在冷却时记一行，避免 10 秒一行的噪音
+      Write-WatchLog ("[HOLD] net={0} 样本 {1}/{2} 冷却剩余 {3}s，暂不改写 proxy_mode（切网抖动会白烧 mux 握手）" -f $name, $pendingCount, $ConfirmSamples, $holdLeft)
+    }
   } elseif ($retryPending -and $now -ge $nextRetry) {
     $needRun = $true
     $reason = 'retry'
@@ -348,6 +375,16 @@ while ($true) {
     }
   }
 
+  # 手动锁定（2026-12-11）：data\proxy_manual 存在时，网络变化不再触发自动改写。
+  # 只拦 net-change；shim 挂了（reason=shim-hung/retry）仍要走 AutoDetect 把它捞回来。
+  # 真正写 proxy_mode 的是 Set-OpencodeProxy.ps1，那里也有一道同样的守卫（双保险）。
+  if ($needRun -and $reason -eq 'net-change' -and (Test-Path (Join-Path $ProjectRoot 'data\proxy_manual'))) {
+    Write-WatchLog '[MANUAL] skip auto-switch (proxy_manual present)'
+    $lastNet = $name
+    $pendingCount = 0
+    $needRun = $false
+  }
+
   if ($needRun) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $child -Action AutoDetect *>&1
@@ -361,6 +398,8 @@ while ($true) {
     } else {
       $retryPending = $false
       $lastNet = $name
+      $pendingCount = 0
+      if ($reason -eq 'net-change') { $lastSwitchAt = Get-Date }
       $summary = ($out | Where-Object { $_ -match '^\[' } | Select-Object -Last 1)
       if (-not $summary) { $summary = '(no output)' }
       Write-WatchLog ("[RUN] net={0} reason={1} code={2} {3}ms :: {4}" -f $name, $reason, $code, $ms, $summary)

@@ -13,11 +13,25 @@ Design decisions:
   read request → parse → connect downstream → pipe both ways.
 - Two gates protect against a tunnel that is *up* but not *working*
   (the normal campus failure mode, measured 2026-11-12):
-    1. health gate — read data/tunnel_health written by Keep-Mux-Alive.ps1;
-       a fresh snapshot with a poor success rate means "go direct".
+    1. health gate — read data/tunnel_health written by Keep-Mux-Alive.ps1.
+       Three verdicts (revised 2026-12-13, see AGENTS.md bug #15):
+         good    measured OK, or a recent real probe succeeded  -> use the tunnel
+         bad     measured below CFST_TUNNEL_HEALTH_MIN_RATE     -> start direct
+         unknown missing / paused / stale / other-bucket        -> depends on target
+       'unknown' is *not* evidence of failure. Targets under CFST_QUOTA_HOSTS
+       (opencode.ai — the free gateway counts quota per egress IP) prefer the
+       tunnel, because campus direct has an exhausted egress and is a guaranteed
+       429; everything else keeps the 2026-12-11 fail-closed behaviour, which is
+       what stopped app launches from waiting 8 s on an unmeasured bucket.
+       A throttled background probe converts 'unknown' into real evidence either
+       way (trusted for CFST_GATE_PROBE_TRUST_TTL seconds).
     2. first-byte gate — for TLS over the tunnel, if the upstream produces no
-       byte within CFST_TUNNEL_FIRSTBYTE_TIMEOUT, replay the buffered client
-       block on a fresh direct connection.
+       byte within CFST_TUNNEL_FIRSTBYTE_TIMEOUT (2 s), replay the buffered
+       client block on a fresh direct connection.
+    3. per-bucket breaker — three consecutive first-byte timeouts take that
+       bucket out of service for CFST_TUNNEL_BREAK_SECONDS (300 s), then one
+       half-open trial decides whether it recovers. Per bucket on purpose:
+       campus direct still blackholes some Cloudflare hosts (bug #9).
 - Direct connections race *every* resolved address in parallel (3 s each)
   instead of letting asyncio walk them in DNS order. Measured 2026-12-05:
   opencode.ai resolves to 104.18.11.66 (blackholed here) first and
@@ -50,6 +64,7 @@ import sys
 import time
 import queue
 import socket
+import ssl
 import asyncio
 import argparse
 import signal
@@ -70,6 +85,10 @@ HEALTH_FILE   = os.path.join(DATA_DIR, 'tunnel_health')
 # instance bound to two Hong Kong IPv4s). Switching is just rewriting this file —
 # no process restart, no environment change.
 QUOTA_FILE    = os.path.join(DATA_DIR, 'quota_active')
+# 回收信号：Watch-Quota 检测到额度耗尽（并切桶）后把里面的序号 +1。
+# shim 看到序号变化就断开所有已建立的连接，逼客户端重连——老连接永远不会
+# 自己换出口，只有重连才会重新 read_quota()/read_mode()。
+RECYCLE_FILE  = os.path.join(DATA_DIR, 'shim_recycle')
 LOG_FILE      = os.path.join(DATA_DIR, 'shim_proxy.log')
 CRASH_LOG     = os.path.join(DATA_DIR, 'shim_crash.log')
 
@@ -143,9 +162,44 @@ DOWNSTREAM_TIMEOUT = 15  # seconds to establish the downstream socket, per path
 # with '<epoch> <ok> <total> <alive> <running|paused>'.
 HEALTH_MIN_RATE   = _env_float('CFST_TUNNEL_HEALTH_MIN_RATE', 0.8)
 HEALTH_MAX_AGE    = _env_int('CFST_TUNNEL_HEALTH_MAX_AGE', 60)
+# Fail-closed window (2026-12-11). A snapshot that is missing, belongs to another
+# bucket, is paused, or is older than this many MINUTES is treated as "unknown"
+# and the connection starts direct instead of paying FIRSTBYTE_TIMEOUT on every
+# new connection. Before this, the gate failed open and a whole day of
+# unmeasured hk-a traffic turned into "8 s wait, then direct" for every app.
+HEALTH_MAX_AGE_MIN = _env_float('CFST_HEALTH_MAX_AGE_MIN', 10.0) * 60.0
 # First-byte gate: how long to wait for the tunnel to answer after we forward the
 # client's first block (TLS ClientHello) before retrying the same bytes direct.
-FIRSTBYTE_TIMEOUT = _env_int('CFST_TUNNEL_FIRSTBYTE_TIMEOUT', 8)
+# 2 s since 2026-12-11: the old 8 s added a visible stall to every app launch
+# when a bucket was dead. A healthy local tunnel answers in milliseconds.
+FIRSTBYTE_TIMEOUT = _env_int('CFST_TUNNEL_FIRSTBYTE_TIMEOUT', 2)
+# A local mixed proxy must answer CONNECT almost instantly. Giving it the full
+# DOWNSTREAM_TIMEOUT (15 s) turned a wedged xray into a 15 s app stall before the
+# direct fallback even started, so the tunnel path gets its own short budget.
+TUNNEL_CONNECT_TIMEOUT = _env_float('CFST_TUNNEL_CONNECT_TIMEOUT', 3.0)
+
+# Per-bucket breaker (2026-12-11). Only a first-byte timeout counts; a success
+# clears the counter. Three consecutive timeouts take that bucket out of service
+# for CFST_TUNNEL_BREAK_SECONDS, then one half-open trial decides whether it
+# recovers. Per-bucket on purpose: campus direct still blackholes some Cloudflare
+# hosts (AGENTS.md bug #9), so a global "tunnel off" would hurt more than help.
+BUCKET_FAIL_THRESHOLD = _env_int('CFST_TUNNEL_BREAK_AFTER', 3)
+BUCKET_BREAK_SECONDS  = _env_int('CFST_TUNNEL_BREAK_SECONDS', 300)
+BUCKET_BREAK_LOG_GAP  = 60          # seconds between repeated "[BREAK] ... 熔断中" lines
+BUCKET_PROBE_GAP      = 60          # seconds between background probes for one bucket
+# ---- 证据缺失时走哪条路（2026-12-13 实测修正）----
+# tunnel_health 只能说明"心跳有没有在测这个桶"。心跳一暂停（切网、切节点、刚换桶），
+# 快照就变成 paused / 桶不符。2026-12-11 把"没测过"直接当成"隧道坏了"去推直连，
+# 在校园网下是**更坏**的选择：实测校园网直连出口（CGNAT IPv4 / 设备 IPv6）的免费额度
+# 已经耗尽，走直连必吃 429 —— 20:28 / 20:29 / 20:32 三次"切桶没效果"全是闸门把连接
+# 推去了直连，而同一秒 [GATE] probe 对 hk-a / hk-b 都返回 TLS ok。
+# 所以拆开两种判据：'bad'（实测低于阈值）仍然走直连；'unknown'（没测过）按主机决定 ——
+# 吃免费网关额度的主机优先隧道（让首字节闸去证伪），其它主机保持 fail-closed，
+# 不能回退掉"程序启动不再卡 8 秒"那个修复。
+GATE_QUOTA_HOST = (os.environ.get('CFST_GATE_QUOTA_HOST') or 'tunnel').strip().lower()
+GATE_OTHER_HOST = (os.environ.get('CFST_GATE_OTHER_HOST') or 'direct').strip().lower()
+# 后台探测成功后信任多久（秒）。心跳没在测当前桶时，这是唯一拿得到的真实证据。
+PROBE_TRUST_TTL = _env_float('CFST_GATE_PROBE_TRUST_TTL', 60.0)
 
 # Direct-connection address racing. Cloudflare anycast returns several A/AAAA
 # records and right now one of opencode.ai's two A records is blackholed from
@@ -175,6 +229,78 @@ HEALTH_PROBE_HOST = (os.environ.get('CFST_SHIM_HEALTH_HOST') or
 # Extra per-connection console output (the hidden console is not readable in
 # normal operation, and writing to it on the hot path can block on Windows).
 SHIM_VERBOSE      = os.environ.get('CFST_SHIM_VERBOSE', '') == '1'
+# 出口地址族偏好：auto（默认）| ipv4 | ipv6。只作用于直连；隧道本来就落在 127.0.0.1。
+# 需要它的原因：同一台机器可能同时具备 IPv4 和 IPv6 出口（热点会下发 IPv6），
+# 而免费额度按出口 IP 计——固定一族才能让"这次请求走哪个 IP"可复现。
+EGRESS_FAMILY     = (os.environ.get('CFST_EGRESS_FAMILY') or 'auto').strip().lower()
+# 用户显式固定族时（ipv4/ipv6）恒等于它；auto 时为 None，改由下面的 _egress_af 决定。
+_PINNED_AF        = {'ipv4': socket.AF_INET, 'ipv6': socket.AF_INET6}.get(EGRESS_FAMILY)
+# 当前生效的优先族。auto 模式下每次 [RECYCLE] 翻到另一族，原因见 flip_egress_family()。
+_egress_af        = _PINNED_AF
+# 最近一次成功连上的族，翻转时以它取反（比"猜系统会选哪族"可靠）。
+_egress_last      = None
+# 只对这几个主机记录实际上游地址（peer=...），否则日志会被广告域名淹没。
+PEER_LOG_HOSTS    = {h.strip().lower() for h in
+                     (os.environ.get('CFST_LOG_PEER_HOSTS') or
+                      'opencode.ai,api.opencode.ai,models.opencode.ai').split(',') if h.strip()}
+# "额度主机"= 按出口 IP 记账免费额度的域名后缀。这些域名走直连会撞上已经耗尽的
+# 出口额度（实测 2026-12-13 校园网：直连 429、经隧道 200），所以它们在"没有健康证据"时
+# 必须优先隧道，而不是像其它主机那样优先直连（普通直连最多慢，额度主机直连必失败）。
+QUOTA_DOMAINS     = tuple(d.strip().lower().lstrip('.') for d in
+                          (os.environ.get('CFST_QUOTA_HOSTS') or 'opencode.ai').split(',')
+                          if d.strip())
+
+
+def is_quota_host(host):
+    """opencode.ai 及其任意子域名 = 走免费网关、按出口 IP 计额度的目标。"""
+    h = (host or '').strip().lower().rstrip('.')
+    return any(h == d or h.endswith('.' + d) for d in QUOTA_DOMAINS)
+# 回收开关与轮询间隔（CFST_SHIM_RECYCLE=0 可整体关掉）
+RECYCLE_ENABLED   = (os.environ.get('CFST_SHIM_RECYCLE') or '1') != '0'
+RECYCLE_POLL      = _env_float('CFST_SHIM_RECYCLE_POLL', 5.0)
+
+
+def af_name(family):
+    """Human-readable name of an address family (for logs)."""
+    return {socket.AF_INET: 'ipv4', socket.AF_INET6: 'ipv6'}.get(family, 'auto')
+
+
+def note_egress_family(family):
+    """Remember which family the last successful direct connection used."""
+    global _egress_last
+    _egress_last = family
+
+
+def flip_egress_family():
+    """
+    Point the next connection at the other family (auto mode only).
+
+    Why: the free quota may be counted per egress IP, and this machine has two
+    genuinely different exits — a shared carrier-NAT IPv4 (223.104.x.x, one
+    pool for many subscribers) and a device-unique IPv6. When a quota error
+    shows up we cannot tell which one is spent, so the cheapest recovery is to
+    use the other one on the next connection instead of guessing.
+
+    A pinned family (CFST_EGRESS_FAMILY=ipv4|ipv6) is never flipped — that is
+    the user saying "keep it there".
+    Returns:
+        (old, new) families, or (f, f) when pinned.
+    """
+    global _egress_af
+    if _PINNED_AF is not None:
+        return _egress_af, _egress_af
+    base = _egress_af if _egress_af is not None else (
+        _egress_last if _egress_last is not None else socket.AF_INET6)
+    new = socket.AF_INET if base == socket.AF_INET6 else socket.AF_INET6
+    old = _egress_af
+    _egress_af = new
+    # The resolver cache stores address lists; preference lives in connect_direct,
+    # but a stale list would still be fine — clearing it keeps the timeline honest.
+    try:
+        _dns_cache.clear()
+    except NameError:
+        pass
+    return old, new
 
 
 # ── Non-blocking logger (queue + writer thread) ───────────────────────
@@ -423,42 +549,201 @@ def read_tunnel_health():
         return None
     data = dict(_health_data)
     data['age'] = time.time() - data['epoch']
+    # Freshness of the FILE, not just of the epoch it claims: a heartbeat that
+    # froze mid-write (or a snapshot copied from yesterday) must not look fresh.
+    data['file_age'] = max(0.0, time.time() - mtime)
     return data
 
 
 def tunnel_health_usable(bucket: str):
     """
-    Decide whether the tunnel *for this bucket* is worth using.
+    Decide what the evidence says about *this bucket's* tunnel.
 
-    Returns (usable, reason). Fails open — missing/stale/paused/empty snapshots
-    mean "not measured", not "broken", so the old port-only behaviour stays.
-    Only a fresh running snapshot with a poor success rate flips it to False.
-    A snapshot measured on another bucket is ignored: right after a switch the
-    old bucket's numbers say nothing about the new one.
+    Returns (level, reason) with level in:
+      'good'    有证据说隧道在干活（心跳成功率达标，或近期真实探测成功）
+      'bad'     有证据说不干活（测过、成功率低于阈值或全失败）→ 走直连
+      'unknown' **没测过**（无快照 / 桶不符 / 心跳暂停 / 过期 / 无样本）
+
+    'unknown' 不等于 'bad'，这是 2026-12-13 的修正。2026-12-11 把两者合并成
+    fail-closed（"没测过就别为它付首字节超时"），当时假定"直连是已知能用的路"；
+    但校园网下这个假定不成立：直连出口的免费额度已经耗尽，推直连等于推 429。
+    实测三次"切桶无效"（hk-a / hk-b）全是闸门把连接送去了直连，
+    而同一秒的 [GATE] probe 对同一个桶返回 TLS ok。
+    由调用方按主机类型决定 unknown 走哪边（额度主机优先隧道）。
     """
+    now = time.monotonic()
+    trusted_until = _probe_ok_until.get(bucket, 0.0)
+    if trusted_until > now:
+        return 'good', f"探测实测可用（剩余 {int(trusted_until - now)}s）"
+
     health = read_tunnel_health()
     if not health:
-        return True, '无快照'
-    if health.get('bucket') and health['bucket'] != bucket:
-        return True, f"快照属于其他桶({health['bucket']})"
+        return 'unknown', '无快照'
+    snap_bucket = health.get('bucket') or ''
+    if snap_bucket != bucket:
+        return 'unknown', f"快照桶={snap_bucket or 'unknown'} 与活动桶不符"
     if health['state'] != 'running':
-        return True, '心跳已暂停'
-    if health['age'] > HEALTH_MAX_AGE:
-        return True, f"快照过期 {int(health['age'])}s"
+        return 'unknown', f"心跳状态={health['state']}"
+    if health['age'] > HEALTH_MAX_AGE_MIN or health['file_age'] > HEALTH_MAX_AGE_MIN:
+        return 'unknown', f"快照过期 {int(max(health['age'], health['file_age']))}s"
     if health['total'] <= 0:
-        return True, '无样本'
-    if health['ok'] <= 0:
-        # 0/30 right after a restart means "not measured yet", not "broken".
-        # Never demote to direct on this evidence: on campus direct is exactly
-        # the path that does not work (measured 2026-12-05 11:58:43 — the gate
-        # sent a fresh tunnel to direct and every request died with 502).
-        # A tunnel that is really dead is still caught per connection by the
-        # first-byte gate.
-        return True, '无成功样本'
+        return 'unknown', '无样本'
     rate = health['ok'] / health['total']
+    if health['ok'] <= 0:
+        return 'bad', f"ok=0/{health['total']} 全失败"
     if rate < HEALTH_MIN_RATE:
-        return False, f"ok={health['ok']}/{health['total']} ({rate:.0%})"
-    return True, f"ok={health['ok']}/{health['total']} ({rate:.0%})"
+        return 'bad', f"ok={health['ok']}/{health['total']} ({rate:.0%})"
+    return 'good', f"ok={health['ok']}/{health['total']} ({rate:.0%})"
+
+
+# ── Per-bucket breaker + background probe ─────────────────────────────
+# Single-threaded event loop: plain dicts are fine, no locks.
+_bucket_fails = {}            # bucket -> consecutive first-byte timeouts
+_bucket_open_until = {}       # bucket -> monotonic deadline of the cool-down
+_bucket_halfopen = set()      # buckets whose single half-open trial is in flight
+_bucket_gate_log = {}         # bucket -> last monotonic time we logged "[BREAK] 熔断中"
+_bucket_probe_last = {}       # bucket -> last monotonic time we started a probe
+# bucket -> monotonic deadline until which a successful real probe counts as
+# evidence. Without it, a paused heartbeat (switching networks / switching nodes
+# / right after a bucket rotation) means "no evidence", and the only fallback the
+# old gate knew was direct — which for the quota hosts is the exhausted egress.
+_probe_ok_until = {}
+
+
+def _log_gate(bucket: str, action: str, reason: str):
+    """Throttled '[GATE]' line so a stuck snapshot can't flood the log."""
+    now = time.monotonic()
+    key = 'gate:' + bucket
+    if now - _bucket_gate_log.get(key, 0.0) < BUCKET_BREAK_LOG_GAP:
+        return
+    _bucket_gate_log[key] = now
+    snap = (read_tunnel_health() or {}).get('bucket') or 'unknown'
+    write_log(f'[GATE] {action} bucket={snap} active={bucket} ({reason})')
+
+
+def bucket_gate(bucket: str) -> str:
+    """
+    Classify the breaker state for a bucket.
+
+    Returns 'ok' (use the tunnel), 'open' (cooling down, go direct) or
+    'halfopen' (first caller after the cool-down may try the tunnel once).
+    """
+    until = _bucket_open_until.get(bucket, 0.0)
+    if until <= 0.0:
+        return 'ok'
+    now = time.monotonic()
+    if now < until:
+        return 'open'
+    if bucket in _bucket_halfopen:
+        return 'open'                      # a trial is already in flight
+    _bucket_halfopen.add(bucket)
+    write_log(f'[HALFOPEN] bucket={bucket} 冷却结束，放行 1 条连接试隧道')
+    return 'halfopen'
+
+
+def note_bucket_result(bucket: str, ok: bool):
+    """
+    Record the outcome of a real tunnelled first byte.
+
+    A success clears the bucket completely. A failure either re-breaks a
+    half-open trial immediately or increments the consecutive counter.
+    Only call this from the first-byte gate: connect-level failures have their
+    own fallback and must not count (they are usually the peer, not the tunnel).
+    """
+    if ok:
+        _bucket_fails.pop(bucket, None)
+        if _bucket_open_until.pop(bucket, 0.0) or bucket in _bucket_halfopen:
+            write_log(f'[BREAK] bucket={bucket} 半开探测成功，恢复正常')
+        _bucket_halfopen.discard(bucket)
+        return
+    if bucket in _bucket_halfopen:
+        _bucket_halfopen.discard(bucket)
+        _bucket_open_until[bucket] = time.monotonic() + BUCKET_BREAK_SECONDS
+        write_log(f'[BREAK] bucket={bucket} 半开探测失败 cool-down {BUCKET_BREAK_SECONDS}s')
+        return
+    fails = _bucket_fails.get(bucket, 0) + 1
+    _bucket_fails[bucket] = fails
+    if fails >= BUCKET_FAIL_THRESHOLD:
+        _bucket_fails[bucket] = 0
+        _bucket_open_until[bucket] = time.monotonic() + BUCKET_BREAK_SECONDS
+        write_log(f'[BREAK] bucket={bucket} 连续 {fails} 次首字节超时 cool-down {BUCKET_BREAK_SECONDS}s')
+
+
+def abort_bucket_trial(bucket: str):
+    """Half-open trial could not even establish the downstream socket."""
+    if bucket in _bucket_halfopen:
+        _bucket_halfopen.discard(bucket)
+        _bucket_open_until[bucket] = time.monotonic() + BUCKET_BREAK_SECONDS
+        write_log(f'[BREAK] bucket={bucket} 半开探测无法建立连接 cool-down {BUCKET_BREAK_SECONDS}s')
+
+
+def _probe_bucket_sync(port: int, host: str = 'cp.cloudflare.com'):
+    """
+    Blocking probe: CONNECT through the bucket's mixed proxy, then a real TLS
+    handshake. Runs in the default executor so the event loop never blocks.
+    Returns (ok, detail).
+    """
+    timeout = max(3.0, FIRSTBYTE_TIMEOUT + 3.0)
+    sock = None
+    try:
+        sock = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+        sock.settimeout(timeout)
+        sock.sendall(
+            f'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n'.encode()
+        )
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return False, 'tunnel closed during CONNECT'
+            buf += chunk
+            if len(buf) > 8192:
+                return False, 'CONNECT header too large'
+        status = buf.split(b'\r\n', 1)[0].decode('latin-1', errors='replace')
+        if '200' not in status and '101' not in status:
+            return False, f'CONNECT rejected: {status[:60]}'
+        ctx = ssl.create_default_context()
+        tls = ctx.wrap_socket(sock, server_hostname=host)
+        tls.close()
+        return True, 'TLS ok'
+    except Exception as exc:
+        return False, type(exc).__name__
+    finally:
+        if sock:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+async def probe_bucket(bucket: str):
+    """Background probe for one bucket; never raises into the caller."""
+    port = tunnel_port_for(bucket)
+    loop = asyncio.get_running_loop()
+    started = time.monotonic()
+    try:
+        ok, detail = await loop.run_in_executor(None, _probe_bucket_sync, port)
+    except Exception as exc:               # executor explosion: treat as failure
+        ok, detail = False, type(exc).__name__
+    write_log(
+        f'[GATE] probe bucket={bucket} port={port} '
+        f'{"ok" if ok else "fail"} {detail} {int((time.monotonic() - started) * 1000)}ms'
+    )
+    if ok:
+        note_bucket_result(bucket, True)
+        # 这条证据比快照可靠：它是我们刚刚真的拨出去、真的完成 TLS 握手拿到的。
+        _probe_ok_until[bucket] = time.monotonic() + PROBE_TRUST_TTL
+    else:
+        _probe_ok_until.pop(bucket, None)
+
+
+def schedule_bucket_probe(bucket: str):
+    """Throttled fire-and-forget probe, so an unknown snapshot becomes evidence."""
+    now = time.monotonic()
+    if now - _bucket_probe_last.get(bucket, 0.0) < BUCKET_PROBE_GAP:
+        return
+    _bucket_probe_last[bucket] = now
+    asyncio.ensure_future(probe_bucket(bucket))
 
 
 # ── Downstream connectors ─────────────────────────────────────────────
@@ -529,6 +814,10 @@ async def _resolve(host, port):
         seen.add((family, ip))
         addrs.append((ip, family))
 
+    # 注意：这里不做地址族过滤。家族偏好放在 connect_direct 里做"分组竞速"——
+    # 过滤掉另一族就等于"优先族全挂时整条链路不可用"，而本机确实会碰到
+    # IPv6 整段不通的网络（校园网曾如此）。缓存的应是完整列表，偏好变化才不会
+    # 被缓存钉住 30 秒。
     if addrs:
         if len(_dns_cache) > 256:            # keep the map bounded
             _dns_cache.clear()
@@ -544,6 +833,46 @@ async def _connect_one(ip, port, family):
     )
 
 
+async def _race_group(group, host, port):
+    """
+    Race one address group in parallel; first success wins.
+
+    Args:
+        group: list of (ip, family) tuples to dial concurrently.
+        host: destination hostname (failure bookkeeping key).
+        port: destination port.
+    Returns:
+        ((reader, writer), None) on success, (None, last_error) when every
+        address in the group failed.
+    """
+    tasks = {}
+    for ip, family in group:
+        tasks[asyncio.ensure_future(_connect_one(ip, port, family))] = (ip, family)
+
+    last_err = None
+    try:
+        while tasks:
+            done, _ = await asyncio.wait(list(tasks), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                ip, family = tasks.pop(task)
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is None:
+                    _note_addr_ok(host, ip)
+                    note_egress_family(family)
+                    return task.result(), None
+                last_err = exc
+                _note_addr_fail(host, ip)
+    finally:
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    return None, last_err
+
+
 async def connect_direct(host, port):
     """
     TCP connect to host, racing every resolved address in parallel.
@@ -554,34 +883,34 @@ async def connect_direct(host, port):
     104.18.11.66 (dead) first and 104.18.10.66 (alive) second, and every direct
     request failed with TimeoutError. Racing them makes a dead address cost
     ADDR_CONNECT_TIMEOUT instead of the caller's entire budget.
+
+    Address-family preference is applied as two sequential rounds: the preferred
+    family only, then everybody else. Doing it this way (instead of dropping the
+    other family during resolution) keeps the exit deterministic while still
+    having a fallback — a network with IPv6 blackholed degrades to IPv4 instead
+    of failing outright.
     """
     addrs = await asyncio.wait_for(_resolve(host, port), ADDR_RESOLVE_TIMEOUT)
     if not addrs:
         raise ConnectionError(f'no address resolved for {host}')
 
-    tasks = {}
-    for ip, family in _order_addrs(host, addrs):
-        tasks[asyncio.ensure_future(_connect_one(ip, port, family))] = ip
+    ordered = _order_addrs(host, addrs)
+    if _egress_af is None:
+        rounds = [ordered]
+    else:
+        preferred = [a for a in ordered if a[1] == _egress_af]
+        others = [a for a in ordered if a[1] != _egress_af]
+        rounds = [preferred, others]
 
     last_err = None
-    try:
-        while tasks:
-            done, _ = await asyncio.wait(list(tasks), return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                ip = tasks.pop(task)
-                if task.cancelled():
-                    continue
-                exc = task.exception()
-                if exc is None:
-                    _note_addr_ok(host, ip)
-                    return task.result()
-                last_err = exc
-                _note_addr_fail(host, ip)
-    finally:
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+    for group in rounds:
+        if not group:
+            continue
+        result, err = await _race_group(group, host, port)
+        if result is not None:
+            return result
+        if err is not None:
+            last_err = err
 
     raise last_err or ConnectionError(f'no usable address for {host}')
 
@@ -656,7 +985,8 @@ async def _connect_downstream(host, port, prefer_tunnel):
         try:
             if path == 'proxy':
                 reader, writer = await asyncio.wait_for(
-                    connect_via_proxy(host, port, tunnel_port), DOWNSTREAM_TIMEOUT
+                    connect_via_proxy(host, port, tunnel_port),
+                    min(DOWNSTREAM_TIMEOUT, TUNNEL_CONNECT_TIMEOUT)
                 )
             else:
                 reader, writer = await asyncio.wait_for(
@@ -776,12 +1106,15 @@ async def _close_writers(*writers):
             pass
 
 
-async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port):
+async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, bucket):
     """
     Forward one client block through the tunnel, then require the upstream to
     answer within FIRSTBYTE_TIMEOUT; otherwise replay that block on a direct
     connection.
 
+    This is also the only place that feeds the per-bucket breaker: a first byte
+    proves that bucket's tunnel works right now, silence is the failure signal.
+    
     Why this exists: a dead-but-listening tunnel accepts CONNECT (200) and then
     swallows everything. Plain pipe() would not reap the pair until
     PIPE_IDLE_TIMEOUT (5 min), far longer than the caller's own timeout, so the
@@ -806,7 +1139,9 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port):
         reply = None
 
     if not reply:
-        # Tunnel took the stream but produced nothing: retry the same bytes direct.
+        # Tunnel took the stream but produced nothing: count it against this
+        # bucket, then retry the same bytes direct.
+        note_bucket_result(bucket, False)
         try:
             direct_r, direct_w = await asyncio.wait_for(
                 connect_direct(host, port), timeout=DOWNSTREAM_TIMEOUT
@@ -825,6 +1160,8 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port):
             return
         await pipe(client_r, client_w, direct_r, direct_w)
         return
+
+    note_bucket_result(bucket, True)
 
     try:
         client_w.write(reply)
@@ -879,6 +1216,10 @@ def send_error(writer, code, message):
 # Created in main_loop; None only before the server starts.
 _conn_sem = None
 
+# 已建立的转发对 (客户端 writer, 上游 writer)。[RECYCLE] 成对关掉它们：
+# 只关一侧的话另一个方向的 read() 会一直挂着，handler 退不出去。
+_active_pairs = set()
+
 
 async def handle_client(reader, writer):
     """
@@ -914,6 +1255,7 @@ async def _handle_client(reader, writer):
     5. Send response to client
     6. Pipe data both ways until either side closes
     """
+    pair = None
     try:
         # ---- Step 1: Read headers ----
         header_buf = bytearray()
@@ -978,18 +1320,42 @@ async def _handle_client(reader, writer):
         bucket = read_quota()
 
         # ---- Step 4: Connect downstream ----
-        # The heartbeat's own measurements can say the tunnel is not delivering
-        # (data/tunnel_health), in which case we start with direct. Either path
-        # then falls back to the other one, so a dead tunnel and an unreachable
-        # direct route both degrade instead of failing the caller.
+        # 一条规则（2026-12-13 定案）：隧道有"好证据"就走隧道；证据缺失(unknown)或
+        # 偏弱(bad)时按目标主机类型决定退路——
+        #   额度主机（opencode.ai 等，免费网关按出口 IP 计额度）默认仍走隧道：
+        #     实测校园网下直连出口的额度已经耗尽，推直连 = 必吃 429。今天三次
+        #     "切桶没效果"（20:28 hk-a / 20:29 hk-b / 20:32 hk-b）全是闸门把连接
+        #     推去直连造成的，而同一秒 [GATE] probe 对同一个桶返回 TLS ok。
+        #   普通主机保持 2026-12-11 的 fail-closed 走直连：那套治的是"程序首次启动
+        #     卡 8~25 秒"，不能回退。
+        # 能压过这条规则的只有**桶级熔断**（真实首字节超时攒够次数）——
+        # 那才是"隧道活着但不干活"的直接证据。两条路都保留互相回退。
         use_tunnel = (mode == 'proxy')
         prefix = ''
         if use_tunnel:
-            usable, reason = tunnel_health_usable(bucket)
-            if not usable:
+            level, reason = tunnel_health_usable(bucket)
+            if level != 'good':
+                quota_host = is_quota_host(dest_host)
+                prefer = GATE_QUOTA_HOST if quota_host else GATE_OTHER_HOST
+                if prefer != 'tunnel':
+                    use_tunnel = False
+                    prefix = 'gate->'
+                _log_gate(bucket,
+                          f"health {level} → {'tunnel' if use_tunnel else 'direct'}"
+                          f"（{'额度' if quota_host else '普通'}主机默认优先"
+                          f"{'隧道' if use_tunnel else '直连'}）",
+                          reason)
+                schedule_bucket_probe(bucket)      # 把没证据变成有证据
+        if use_tunnel:
+            state = bucket_gate(bucket)
+            if state == 'open':
                 use_tunnel = False
-                prefix = 'health->'
-                write_log(f'[HEALTH] {dest_host}:{dest_port} 隧道健康度 {reason} → 直连')
+                prefix = 'break->'
+                now = time.monotonic()
+                key = 'open:' + bucket
+                if now - _bucket_gate_log.get(key, 0.0) >= BUCKET_BREAK_LOG_GAP:
+                    _bucket_gate_log[key] = now
+                    write_log(f'[BREAK] bucket={bucket} 熔断中 → direct')
 
         try:
             downstream_pr, downstream_tr, mode_used = await _connect_downstream(
@@ -997,10 +1363,16 @@ async def _handle_client(reader, writer):
             )
             mode_used = prefix + mode_used
         except Exception as exc:
+            if use_tunnel:
+                abort_bucket_trial(bucket)
             write_log(f'[ERR] {dest_host}:{dest_port} [{mode}] 连接失败({exc})')
             send_error(writer, 502, 'Connect failed')
             return
         
+        # 登记到回收表：切桶/换网后这些连接必须被主动断开，客户端才会用新出口重连
+        pair = (writer, downstream_tr)
+        _active_pairs.add(pair)
+
         # ---- Step 5: Answer the client, then forward ----
         ok = b'HTTP/1.1 200 Connection Established\r\n\r\n'
         writer.write(ok)
@@ -1019,7 +1391,16 @@ async def _handle_client(reader, writer):
             )
             await downstream_tr.drain()
 
-        write_log(f'[{method}] {dest_host}:{dest_port} -> {dest_path} [{mode_used}] bucket={bucket}')
+        # 对关注的主机记录实际上游地址：额度 429 时能一眼看出是哪条出口出的问题
+        peer = ''
+        if dest_host.lower() in PEER_LOG_HOSTS:
+            try:
+                pn = downstream_tr.get_extra_info('peername')
+                if pn:
+                    peer = f' peer={pn[0]}'
+            except Exception:
+                peer = ''
+        write_log(f'[{method}] {dest_host}:{dest_port} -> {dest_path} [{mode_used}] bucket={bucket}{peer}')
         if SHIM_VERBOSE:
             print(f'[{method}] {dest_host}:{dest_port} [{mode_used}] bucket={bucket}', flush=True)
 
@@ -1028,7 +1409,7 @@ async def _handle_client(reader, writer):
         # silent, so guard the first byte and retry it direct on timeout.
         if method == 'CONNECT' and mode_used == 'proxy' and dest_port == 443:
             await pipe_with_firstbyte_guard(
-                reader, writer, downstream_pr, downstream_tr, dest_host, dest_port
+                reader, writer, downstream_pr, downstream_tr, dest_host, dest_port, bucket
             )
         else:
             await pipe(reader, writer, downstream_pr, downstream_tr)
@@ -1048,7 +1429,51 @@ async def _handle_client(reader, writer):
             pass
     
     finally:
+        if pair is not None:
+            _active_pairs.discard(pair)
         await _close_writers(writer)
+
+
+async def recycle_watcher():
+    """监听 data/shim_recycle 的序号；一变就断开全部已建立连接（客户端会自动重连）。
+
+    为什么需要：shim 按连接决定出口（bucket 只在建连时读一次），换桶/换网都不会让
+    已建好的连接迁移，只有断开重连才会走到新出口。Watch-Quota 在检测到额度耗尽、
+    切桶之后 +1 这个序号：回收只发生在那一刻，平时一个字节都不动。
+    """
+
+    def read_seq():
+        try:
+            with open(RECYCLE_FILE, 'r', encoding='utf-8-sig') as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return ''
+        except Exception:
+            return ''
+
+    if not RECYCLE_ENABLED:
+        write_log('[RECYCLE] 已禁用（CFST_SHIM_RECYCLE=0）')
+        return
+
+    last = read_seq()
+    while True:
+        await asyncio.sleep(RECYCLE_POLL)
+        cur = read_seq()
+        if cur == last:
+            continue
+        last = cur
+        pairs = list(_active_pairs)
+        write_log(f'[RECYCLE] 序号 {cur or "(empty)"} 变化，关闭 {len(pairs)} 条已建立连接')
+        for client_w, upstream_w in pairs:
+            for w in (client_w, upstream_w):
+                try:
+                    w.close()
+                except Exception:
+                    pass
+        # 换族必须排在断开之后：先断开，重连时才会读到新的优先族。
+        old_af, new_af = flip_egress_family()
+        write_log(f'[RECYCLE] 优先出口族 {af_name(old_af)} -> {af_name(new_af)}'
+                  f'{"（固定族，不翻转）" if _PINNED_AF is not None else "（下次重连生效）"}')
 
 
 # ── Main ──────────────────────────────────────────────────────────────
@@ -1075,6 +1500,7 @@ async def main_loop():
     asyncio.ensure_future(_heartbeat())
     _start_lag_watchdog()
     _conn_sem = asyncio.Semaphore(MAX_CONNECTIONS)
+    asyncio.ensure_future(recycle_watcher())
     
     # Register signal handlers (limited Windows support)
     for sig_name in ('SIGINT', 'SIGTERM'):
@@ -1098,7 +1524,8 @@ async def main_loop():
     bucket = read_quota()
     banner = (f'Shim started on http://127.0.0.1:{SHIM_PORT} '
               f'(tunnel :{tunnel_port_for(bucket)} bucket={bucket}, '
-              f'mode={read_mode()}, pid={os.getpid()})')
+              f'mode={read_mode()}, egress={EGRESS_FAMILY}/{af_name(_egress_af)}, '
+              f'pid={os.getpid()})')
     write_log(banner)
     print(banner, flush=True)
     

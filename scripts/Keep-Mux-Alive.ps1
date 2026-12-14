@@ -109,7 +109,7 @@ function Write-Health([string]$Message) {
 # 而 opencode 10s 就超时了 —— 表现就是"开 v2rayN 就访问不了"。这里每轮都写（不是每 10 轮），
 # 让 shim 能在几十秒内看出"隧道已经不干活了"并改走直连。
 # 第 6 个字段是额度桶：shim 正在用的桶与快照的桶不一致时，这份数据说明不了那个桶的好坏，
-# 必须当作"未测量"（fail-open），否则切桶瞬间会拿旧桶的数字把新桶错误地打进直连。
+# 必须当作"未测量"（fail-closed），否则切桶瞬间会拿旧桶的数字把新桶错误地打进直连。
 function Write-TunnelHealth([int]$Ok, [int]$Total, [int]$Alive, [string]$State, [string]$Bucket) {
   try {
     $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -324,9 +324,21 @@ function Restart-HkTunnel {
   $script = Join-Path $PSScriptRoot 'Start-TunnelHK.ps1'
   if (-not (Test-Path $script)) { Write-Health '[WARN] 找不到 Start-TunnelHK.ps1，无法重启香港隧道'; return $false }
   try {
-    Start-Process -FilePath 'powershell.exe' `
+    # 不能用 -Wait：Start-TunnelHK.ps1 起完常驻的 xray 就退出，而 -Wait 等的是整棵进程树，
+    # 会把心跳永久吊在 xray 上（2026-12-13 实测 10:50 卡到 16:16，期间零日志写入、
+    # tunnel_health 不再刷新，shim 因此判不出隧道好坏）。
+    # 这里只等包装脚本本身，并留 45 秒上限（脚本内部配置自检 + 等端口最多约 30 秒）。
+    $proc = Start-Process -FilePath 'powershell.exe' `
       -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '" -Restart') `
-      -WindowStyle Hidden -Wait | Out-Null
+      -WindowStyle Hidden -PassThru
+    if (-not $proc.WaitForExit(45000)) {
+      Write-Health ("[WARN] 重启香港隧道超时 45s（pid={0} 仍在运行），交给外层等端口" -f $proc.Id)
+      return $false
+    }
+    if ($proc.ExitCode -ne 0) {
+      Write-Health ("[WARN] 重启香港隧道失败：Start-TunnelHK.ps1 退出码 {0}" -f $proc.ExitCode)
+      return $false
+    }
     return $true
   } catch {
     Write-Health ("[WARN] 重启香港隧道失败：{0}" -f $_.Exception.Message)
