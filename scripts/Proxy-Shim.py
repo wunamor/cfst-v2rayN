@@ -26,12 +26,20 @@ Design decisions:
        A throttled background probe converts 'unknown' into real evidence either
        way (trusted for CFST_GATE_PROBE_TRUST_TTL seconds).
     2. first-byte gate — for TLS over the tunnel, if the upstream produces no
-       byte within CFST_TUNNEL_FIRSTBYTE_TIMEOUT (2 s), replay the buffered
-       client block on a fresh direct connection.
-    3. per-bucket breaker — three consecutive first-byte timeouts take that
-       bucket out of service for CFST_TUNNEL_BREAK_SECONDS (300 s), then one
+       byte within CFST_TUNNEL_FIRSTBYTE_TIMEOUT, recover per host class
+       (revised 2026-12-14): quota hosts retry the same bucket on a fresh tunnel
+       connection first (CFST_QUOTA_TUNNEL_RETRIES × CFST_QUOTA_RETRY_TIMEOUT),
+       because their direct exit is the one with no free quota and the old
+       "replay direct" produced bogus 429s; other hosts replay direct at once.
+       The last-resort direct replay for a quota host is logged separately as
+       [FIRSTBYTE-DIRECT].
+    3. per-bucket breaker — N consecutive first-byte timeouts take that bucket
+       out of service for CFST_TUNNEL_BREAK_SECONDS (300 s), then one
        half-open trial decides whether it recovers. Per bucket on purpose:
-       campus direct still blackholes some Cloudflare hosts (bug #9).
+       campus direct still blackholes some Cloudflare hosts (bug #9). During a
+       cool-down a quota host still gets one real tunnel trial every
+       CFST_BREAK_QUOTA_TRIAL_GAP seconds, because direct is a 429 for it and a
+       recovered bucket should not stay locked out for the full 5 minutes.
 - Direct connections race *every* resolved address in parallel (3 s each)
   instead of letting asyncio walk them in DNS order. Measured 2026-12-05:
   opencode.ai resolves to 104.18.11.66 (blackholed here) first and
@@ -187,6 +195,18 @@ BUCKET_FAIL_THRESHOLD = _env_int('CFST_TUNNEL_BREAK_AFTER', 3)
 BUCKET_BREAK_SECONDS  = _env_int('CFST_TUNNEL_BREAK_SECONDS', 300)
 BUCKET_BREAK_LOG_GAP  = 60          # seconds between repeated "[BREAK] ... 熔断中" lines
 BUCKET_PROBE_GAP      = 60          # seconds between background probes for one bucket
+# ---- 额度主机的首字节重试（2026-12-14）----
+# 实测：2026-12-14 那两条 429 都是"隧道 5 秒没回首字节 → 被静默改道直连"造成的。
+# 直连出口的免费额度按出口 IP + 时间窗计，那一刻已经耗尽，于是本来有额度的请求
+# 拿到 429，Watch-Quota 再据此换桶，白烧一轮。额度主机必须先在同一个桶里重开一条
+# 隧道连接、重放首包（换连接 = 换 mux 会话 = 换节点），全部失败才兜底直连。
+# 默认只 1 次：最坏 5s(首次) + 3s(CONNECT) + 3s(重试) 仍落在客户端的等待预算内；
+# 调大到 2 只为极端抖动，代价是死桶上每条请求多等 3 秒。
+QUOTA_TUNNEL_RETRIES  = _env_int('CFST_QUOTA_TUNNEL_RETRIES', 1)
+QUOTA_RETRY_TIMEOUT   = _env_float('CFST_QUOTA_RETRY_TIMEOUT', 3.0)
+# 熔断期为额度主机留的试验间隔（秒）：300 秒硬冷却会把已恢复的桶一起关在门外，
+# 实测 hk-b 08:30:37 就恢复了，额度请求却硬等到 08:39:31 才重新走隧道。
+BREAK_QUOTA_TRIAL_GAP = _env_float('CFST_BREAK_QUOTA_TRIAL_GAP', 30.0)
 # ---- 证据缺失时走哪条路（2026-12-13 实测修正）----
 # tunnel_health 只能说明"心跳有没有在测这个桶"。心跳一暂停（切网、切节点、刚换桶），
 # 快照就变成 paused / 桶不符。2026-12-11 把"没测过"直接当成"隧道坏了"去推直连，
@@ -603,6 +623,9 @@ _bucket_open_until = {}       # bucket -> monotonic deadline of the cool-down
 _bucket_halfopen = set()      # buckets whose single half-open trial is in flight
 _bucket_gate_log = {}         # bucket -> last monotonic time we logged "[BREAK] 熔断中"
 _bucket_probe_last = {}       # bucket -> last monotonic time we started a probe
+# bucket -> monotonic time of the last "熔断期中放行 1 条额度主机隧道试验"。
+# 与 _bucket_probe_last 分开：那个是后台 TLS 探测，这个是真实业务请求。
+_break_quota_trial_last = {}
 # bucket -> monotonic deadline until which a successful real probe counts as
 # evidence. Without it, a paused heartbeat (switching networks / switching nodes
 # / right after a bucket rotation) means "no evidence", and the only fallback the
@@ -641,12 +664,19 @@ def bucket_gate(bucket: str) -> str:
     return 'halfopen'
 
 
-def note_bucket_result(bucket: str, ok: bool):
+def note_bucket_result(bucket: str, ok: bool, count_failure: bool = True):
     """
     Record the outcome of a real tunnelled first byte.
 
     A success clears the bucket completely. A failure either re-breaks a
     half-open trial immediately or increments the consecutive counter.
+
+    Args:
+        bucket: quota bucket name (us / hk-a / hk-b).
+        ok: whether the tunnel answered.
+        count_failure: False for the break-period "trial" of a quota host — a
+            dead bucket must not keep extending its own cool-down every 30 s,
+            and the trial exists to notice recovery, not to score the bucket.
     Only call this from the first-byte gate: connect-level failures have their
     own fallback and must not count (they are usually the peer, not the tunnel).
     """
@@ -660,6 +690,14 @@ def note_bucket_result(bucket: str, ok: bool):
         _bucket_halfopen.discard(bucket)
         _bucket_open_until[bucket] = time.monotonic() + BUCKET_BREAK_SECONDS
         write_log(f'[BREAK] bucket={bucket} 半开探测失败 cool-down {BUCKET_BREAK_SECONDS}s')
+        return
+    if not count_failure:
+        # 熔断期的额度主机试验失败：只记一行（节流），不动冷却时间。
+        now = time.monotonic()
+        key = 'trialfail:' + bucket
+        if now - _bucket_gate_log.get(key, 0.0) >= BUCKET_BREAK_LOG_GAP:
+            _bucket_gate_log[key] = now
+            write_log(f'[BREAK-TRIAL] bucket={bucket} 隧道试验仍无响应（冷却不变）')
         return
     fails = _bucket_fails.get(bucket, 0) + 1
     _bucket_fails[bucket] = fails
@@ -1106,21 +1144,74 @@ async def _close_writers(*writers):
             pass
 
 
-async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, bucket):
+async def _tunnel_retry(host, port, bucket, first):
+    """
+    用同一个额度桶重开一条隧道连接，并把客户端首包原样重放上去。
+
+    为什么需要：额度主机的免费额度按出口 IP 计，直连出口通常是"没有额度"的那条腿。
+    把一条只是慢了一拍的隧道请求改道直连，等于用一个必然 429 的出口去重试。
+    重开连接会拿到新的 mux 会话（us 是 30 节点 roundRobin），成功率远高于直连。
+
+    Args:
+        host / port: 目标。
+        bucket: 额度桶，决定用哪个本地隧道口。
+        first: 已缓存的客户端首包（TLS 场景就是 ClientHello，重放无副作用）。
+    Returns:
+        (reader, writer, reply) —— 重试连接有回包；
+        None —— 建不起来，或 QUOTA_RETRY_TIMEOUT 内仍无回包（连接已关闭）。
+    """
+    try:
+        r, w = await asyncio.wait_for(
+            connect_via_proxy(host, port, tunnel_port_for(bucket)),
+            min(DOWNSTREAM_TIMEOUT, TUNNEL_CONNECT_TIMEOUT),
+        )
+    except Exception:
+        return None
+    try:
+        w.write(first)
+        await w.drain()
+        reply = await asyncio.wait_for(r.read(8192), QUOTA_RETRY_TIMEOUT)
+    except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, OSError):
+        reply = b''
+    if reply:
+        return r, w, reply
+    await _close_writers(w)
+    return None
+
+
+async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, bucket,
+                                    break_trial=False):
     """
     Forward one client block through the tunnel, then require the upstream to
-    answer within FIRSTBYTE_TIMEOUT; otherwise replay that block on a direct
-    connection.
+    answer within FIRSTBYTE_TIMEOUT; otherwise recover.
+
+    Recovery depends on the host class (2026-12-14):
+      * quota host (opencode.ai …): retry the SAME bucket on a fresh tunnel
+        connection first. Its direct exit is the one that has no free quota, so
+        the old "just go direct" turned a slow tunnel into a bogus 429. Only
+        when every retry is silent do we fall back to direct, logged as
+        [FIRSTBYTE-DIRECT] so the two cases stay countable.
+      * any other host: unchanged — go direct immediately; that is faster and
+        cannot be worse.
 
     This is also the only place that feeds the per-bucket breaker: a first byte
     proves that bucket's tunnel works right now, silence is the failure signal.
-    
+
     Why this exists: a dead-but-listening tunnel accepts CONNECT (200) and then
     swallows everything. Plain pipe() would not reap the pair until
     PIPE_IDLE_TIMEOUT (5 min), far longer than the caller's own timeout, so the
     request is lost before we ever notice. Buffering the first block is safe
     because for TLS the client speaks first — the bytes can be replayed on a
     fresh socket.
+
+    Args:
+        client_r / client_w: client side.
+        up_r / up_w: current downstream (tunnel) side; replaced in place on retry.
+        host / port / bucket: target and quota bucket (logging + tunnel port).
+        break_trial: True when this request is the break-period trial of a quota
+            host, so a failure must not extend the cool-down.
+    Side effects: swaps _active_pairs entry when the downstream is replaced —
+        otherwise [RECYCLE] would close the dead socket and miss the live one.
     """
     try:
         first = await asyncio.wait_for(client_r.read(8192), PIPE_TIMEOUT)
@@ -1138,10 +1229,25 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, 
     except (asyncio.TimeoutError, ConnectionResetError, BrokenPipeError, OSError):
         reply = None
 
+    if not reply and is_quota_host(host):
+        write_log(f'[FIRSTBYTE] {host}:{port} bucket={bucket} '
+                  f'隧道 {FIRSTBYTE_TIMEOUT}s 无响应')
+        # 原来那条已经没救，先关掉；重试成功后回收表指向新连接。
+        _close_all(up_w)
+        for attempt in range(1, QUOTA_TUNNEL_RETRIES + 1):
+            got = await _tunnel_retry(host, port, bucket, first)
+            if got:
+                up_r, up_w, reply = got
+                _active_pairs[client_w] = up_w
+                write_log(f'[FIRSTBYTE-RETRY] {host}:{port} bucket={bucket} '
+                          f'第 {attempt}/{QUOTA_TUNNEL_RETRIES} 次重试隧道成功')
+                break
+            write_log(f'[FIRSTBYTE-RETRY] {host}:{port} bucket={bucket} '
+                      f'第 {attempt}/{QUOTA_TUNNEL_RETRIES} 次仍无响应')
+
     if not reply:
-        # Tunnel took the stream but produced nothing: count it against this
-        # bucket, then retry the same bytes direct.
-        note_bucket_result(bucket, False)
+        # 隧道（含额度主机的重试）都没给回应：记一次桶失败，再兜底直连。
+        note_bucket_result(bucket, False, count_failure=not break_trial)
         try:
             direct_r, direct_w = await asyncio.wait_for(
                 connect_direct(host, port), timeout=DOWNSTREAM_TIMEOUT
@@ -1150,8 +1256,27 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, 
             write_log(f'[ERR] {host}:{port} 首字节超时后直连失败({type(exc).__name__})')
             _close_all(client_w, up_w)
             return
-        write_log(f'[FIRSTBYTE] {host}:{port} 隧道 {FIRSTBYTE_TIMEOUT}s 无响应 → 直连重试')
+        if is_quota_host(host):
+            # 额度主机走直连 = 很可能 429，单独标记，便于按标签统计误降级。
+            # 同时记下 peer/local：额度按出口 IP 计，只有本机源地址能说明这次
+            # 落在哪条出口（CGNAT IPv4 / 设备 IPv6），否则 429 无法归因。
+            info = ''
+            try:
+                pn = direct_w.get_extra_info('peername')
+                if pn:
+                    info += f' peer={pn[0]}'
+                sn = direct_w.get_extra_info('sockname')
+                if sn:
+                    info += f' local={sn[0]}'
+            except Exception:
+                pass
+            write_log(f'[FIRSTBYTE-DIRECT] {host}:{port} bucket={bucket} '
+                      f'隧道重试 {QUOTA_TUNNEL_RETRIES} 次仍无响应 → 直连兜底{info}')
+        else:
+            write_log(f'[FIRSTBYTE] {host}:{port} bucket={bucket} '
+                      f'隧道 {FIRSTBYTE_TIMEOUT}s 无响应 → 直连重试')
         _close_all(up_w)
+        _active_pairs[client_w] = direct_w
         try:
             direct_w.write(first)
             await direct_w.drain()
@@ -1216,9 +1341,11 @@ def send_error(writer, code, message):
 # Created in main_loop; None only before the server starts.
 _conn_sem = None
 
-# 已建立的转发对 (客户端 writer, 上游 writer)。[RECYCLE] 成对关掉它们：
+# 已建立的转发对 {客户端 writer: 上游 writer}。[RECYCLE] 成对关掉它们：
 # 只关一侧的话另一个方向的 read() 会一直挂着，handler 退不出去。
-_active_pairs = set()
+# 用 dict 而不是 set：首字节闸降级/重试会换掉下游 socket，表里必须能跟着换，
+# 否则 [RECYCLE] 关的是已经死掉的那条，真正在用的连接一个都没断。
+_active_pairs = {}
 
 
 async def handle_client(reader, writer):
@@ -1255,7 +1382,7 @@ async def _handle_client(reader, writer):
     5. Send response to client
     6. Pipe data both ways until either side closes
     """
-    pair = None
+    registered = False
     try:
         # ---- Step 1: Read headers ----
         header_buf = bytearray()
@@ -1346,16 +1473,28 @@ async def _handle_client(reader, writer):
                           f"{'隧道' if use_tunnel else '直连'}）",
                           reason)
                 schedule_bucket_probe(bucket)      # 把没证据变成有证据
+        # 熔断处理：普通主机维持"冷却期直接走直连"（它们直连更快，且这条
+        # fail-closed 治的是程序启动卡 8~25 秒）；额度主机则每 BREAK_QUOTA_TRIAL_GAP
+        # 秒放 1 条真实隧道试验 —— 直连对它们等于判 429，而硬等 300 秒会把
+        # 已经恢复的桶一起关在门外（实测 hk-b 08:30:37 就恢复了）。
+        break_trial = False
+        quota_host = is_quota_host(dest_host)
         if use_tunnel:
             state = bucket_gate(bucket)
             if state == 'open':
-                use_tunnel = False
-                prefix = 'break->'
                 now = time.monotonic()
-                key = 'open:' + bucket
-                if now - _bucket_gate_log.get(key, 0.0) >= BUCKET_BREAK_LOG_GAP:
-                    _bucket_gate_log[key] = now
-                    write_log(f'[BREAK] bucket={bucket} 熔断中 → direct')
+                if (quota_host and
+                        now - _break_quota_trial_last.get(bucket, 0.0) >= BREAK_QUOTA_TRIAL_GAP):
+                    _break_quota_trial_last[bucket] = now
+                    break_trial = True
+                    write_log(f'[BREAK-TRIAL] bucket={bucket} 熔断中，额度主机放行 1 条隧道试验')
+                else:
+                    use_tunnel = False
+                    prefix = 'break->'
+                    key = 'open:' + bucket
+                    if now - _bucket_gate_log.get(key, 0.0) >= BUCKET_BREAK_LOG_GAP:
+                        _bucket_gate_log[key] = now
+                        write_log(f'[BREAK] bucket={bucket} 熔断中 → direct')
 
         try:
             downstream_pr, downstream_tr, mode_used = await _connect_downstream(
@@ -1370,8 +1509,8 @@ async def _handle_client(reader, writer):
             return
         
         # 登记到回收表：切桶/换网后这些连接必须被主动断开，客户端才会用新出口重连
-        pair = (writer, downstream_tr)
-        _active_pairs.add(pair)
+        _active_pairs[writer] = downstream_tr
+        registered = True
 
         # ---- Step 5: Answer the client, then forward ----
         ok = b'HTTP/1.1 200 Connection Established\r\n\r\n'
@@ -1391,25 +1530,38 @@ async def _handle_client(reader, writer):
             )
             await downstream_tr.drain()
 
-        # 对关注的主机记录实际上游地址：额度 429 时能一眼看出是哪条出口出的问题
+        # 对关注的主机记录实际上游地址：额度 429 时能一眼看出是哪条出口出的问题。
+        # 直连还要记本机源地址（local=）：额度按出口 IP 计，peer= 只是对端地址，
+        # 看不出这次用的是哪条腿，2026-12-14 排查 429 就卡在这一步。
         peer = ''
-        if dest_host.lower() in PEER_LOG_HOSTS:
+        local = ''
+        if dest_host.lower() in PEER_LOG_HOSTS or is_quota_host(dest_host):
             try:
                 pn = downstream_tr.get_extra_info('peername')
                 if pn:
                     peer = f' peer={pn[0]}'
             except Exception:
                 peer = ''
-        write_log(f'[{method}] {dest_host}:{dest_port} -> {dest_path} [{mode_used}] bucket={bucket}{peer}')
+            if 'direct' in mode_used:
+                try:
+                    sn = downstream_tr.get_extra_info('sockname')
+                    if sn:
+                        local = f' local={sn[0]}'
+                except Exception:
+                    local = ''
+        write_log(f'[{method}] {dest_host}:{dest_port} -> {dest_path} '
+                  f'[{mode_used}] bucket={bucket}{peer}{local}')
         if SHIM_VERBOSE:
             print(f'[{method}] {dest_host}:{dest_port} [{mode_used}] bucket={bucket}', flush=True)
 
         # ---- Step 6: Two-way pipe ----
         # For TLS over the tunnel the upstream can accept the stream and then go
-        # silent, so guard the first byte and retry it direct on timeout.
+        # silent, so guard the first byte and (for quota hosts) retry the tunnel
+        # before ever falling back to the direct exit.
         if method == 'CONNECT' and mode_used == 'proxy' and dest_port == 443:
             await pipe_with_firstbyte_guard(
-                reader, writer, downstream_pr, downstream_tr, dest_host, dest_port, bucket
+                reader, writer, downstream_pr, downstream_tr, dest_host, dest_port,
+                bucket, break_trial
             )
         else:
             await pipe(reader, writer, downstream_pr, downstream_tr)
@@ -1429,8 +1581,8 @@ async def _handle_client(reader, writer):
             pass
     
     finally:
-        if pair is not None:
-            _active_pairs.discard(pair)
+        if registered:
+            _active_pairs.pop(writer, None)
         await _close_writers(writer)
 
 
@@ -1462,7 +1614,7 @@ async def recycle_watcher():
         if cur == last:
             continue
         last = cur
-        pairs = list(_active_pairs)
+        pairs = list(_active_pairs.items())
         write_log(f'[RECYCLE] 序号 {cur or "(empty)"} 变化，关闭 {len(pairs)} 条已建立连接')
         for client_w, upstream_w in pairs:
             for w in (client_w, upstream_w):
