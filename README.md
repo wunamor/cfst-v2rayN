@@ -25,7 +25,7 @@ CFST/
 ├── README.md           # 本文件
 ├── docs/
 │   ├── modules.md      # 各模块职责、参数、实现坑
-│   ├── bugs.md         # 16 条历史 Bug（现象/根因/修法/教训）
+│   ├── bugs.md         # 17 条历史 Bug（现象/根因/修法/教训）
 │   └── conventions.md  # 工程约定、校园网 DPI 对抗实测、编码与任务约束
 ├── scripts/
 │   ├── Fetch-IP.ps1    # 拉取 CIDR 原始列表 → data\ip.txt

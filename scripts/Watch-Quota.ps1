@@ -97,6 +97,18 @@ if ([string]::IsNullOrWhiteSpace($OpenCodeLog)) {
 $BucketOrder = @('us')
 if ($HkEnabled) { $BucketOrder += @('hk-a', 'hk-b') }
 
+# 明确排除的桶（2026-12-16 新增）：免费额度按出口 IP 计，us 桶用完后要等到次日才刷新，
+# 但每次额度错误都会白白拿它做一轮"探针 + 连接回收"——实测 19:03:52 就是这样（[ABORT] 切到
+# us 失败），既浪费一次切换窗口，又多烧约 30 次 TLS 握手。把确认已耗尽的桶填进
+# CFST_QUOTA_SKIP_BUCKETS（逗号分隔），轮换时直接跳过；额度刷新后把它删掉即可恢复。
+$SkipBuckets = @()
+if (-not [string]::IsNullOrWhiteSpace($env:CFST_QUOTA_SKIP_BUCKETS)) {
+  $SkipBuckets = @($env:CFST_QUOTA_SKIP_BUCKETS -split ',' |
+    ForEach-Object { $_.Trim().ToLower() } |
+    Where-Object { $_ } |
+    Where-Object { $BucketOrder -contains $_ })
+}
+
 # 每个桶的本地隧道口（必须与 Proxy-Shim.py 的 BUCKET_PORTS 一致）。
 # 有了它，"这个桶到底通不通、出口是谁"就能直接问，不再靠心跳日志间接推断。
 $BucketPorts = @{
@@ -159,23 +171,31 @@ function Invoke-ShimRecycle([string]$Reason) {
   }
 }
 
-# 取下一个桶，跳过本轮探针已失败的桶（$Skip 里有的）。全部跳过时返回 $null。
+# 取下一个可用桶：跳过本轮探针已失败的（$Skip）、以及 CFST_QUOTA_SKIP_BUCKETS 里确认耗尽的。
+# 没有候选时返回 $null（调用方进长冷却等额度刷新）。
 # 为什么需要跳过：失败后会回滚到 prev，若不跳过，下次又从上一次的位置算出同一个桶，
 # 表现为「永远只试 hk-a」，hk-b 永远轮不到（2026-12-13 实测日志）。
+# 2026-12-16 补一处：**绝不返回 $Current 自己**。其余桶都在失败表里时，回绕会算出当前桶，
+# 于是打出 [TRIGGER] 额度耗尽：hk-a -> hk-a 并"切换"到同一个出口——既不会带来新额度，
+# 又白做一轮回收（约 30 次握手）+ 一次探针，还把 lastSwitchAt 刷新了。
 function Get-NextBucket([string]$Current, [hashtable]$Skip) {
   $idx = [Array]::IndexOf($BucketOrder, $Current)
   if ($idx -lt 0) { $idx = -1 }
   for ($i = 1; $i -le $BucketOrder.Count; $i++) {
     $cand = $BucketOrder[($idx + $i) % $BucketOrder.Count]
+    if ($cand -eq $Current) { continue }
+    if ($SkipBuckets -contains $cand) { continue }
     if (-not $Skip -or -not $Skip.ContainsKey($cand)) { return $cand }
   }
   return $null
 }
 
 # 冷却时长：本轮还有没试过的桶 -> 30s 短冷却尽快轮到它；全试过了 -> 600s 长冷却等额度刷新。
+# 只统计"还能用"的桶（排除跳过名单），否则 us 被排除后会误以为还有候选、一直用 30s 短冷却空转。
 function Get-AbortCooldown {
-  $untried = @($BucketOrder | Where-Object { -not $script:failedBuckets.ContainsKey($_) }).Count
-  if ($untried -gt 1) { return 30 }
+  $untried = @($BucketOrder | Where-Object { ($script:failedBuckets -eq $null) -or (-not $script:failedBuckets.ContainsKey($_)) }).Count
+  $usable = @($BucketOrder | Where-Object { $SkipBuckets -notcontains $_ }).Count
+  if ($untried -gt 1 -and $usable -gt 1) { return 30 }
   return $CooldownSec
 }
 
@@ -403,6 +423,7 @@ if ($Status) {
   $cur = Get-ActiveBucket
   Write-Host ("当前桶   : {0}  出口={1}  隧道口={2}" -f $cur, (Get-BucketEgress $cur), $BucketPorts[$cur])
   Write-Host ("桶顺序   : {0}" -f ($BucketOrder -join ' -> '))
+  Write-Host ("跳过名单 : {0}" -f $(if ($SkipBuckets.Count) { $SkipBuckets -join ', ' } else { '(无，CFST_QUOTA_SKIP_BUCKETS 未配置)' }))
   Write-Host ("proxy模式: {0}" -f $(try { ([System.IO.File]::ReadAllText($modeFile)).Trim() } catch { '?' }))
   Write-Host ("回收序号 : {0}" -f $(if (Test-Path $recycleFile) { ([System.IO.File]::ReadAllText($recycleFile)).Trim() } else { '(未创建)' }))
   Write-Host ("探针模型 : {0}（超时 {1}s）" -f $Model, $ProbeTimeout)
@@ -438,7 +459,7 @@ $lastAbortAt = [datetime]::MinValue
 # 本轮探针失败过的桶。切到别的桶成功、或有人手动改 quota_active 时清空，重新给每个桶机会。
 $failedBuckets = @{}
 $lastBucketObserved = Get-ActiveBucket
-Write-Log ("[START] interval=${Interval}s model=$Model probe_timeout=${ProbeTimeout}s bucket=$(Get-ActiveBucket) log=$OpenCodeLog offset=$offset")
+Write-Log ("[START] interval=${Interval}s model=$Model probe_timeout=${ProbeTimeout}s bucket=$(Get-ActiveBucket) skip=$(if ($SkipBuckets.Count) { $SkipBuckets -join ',' } else { '-' }) log=$OpenCodeLog offset=$offset")
 
 try {
   while ($true) {
@@ -475,11 +496,17 @@ try {
         }
 
         if (-not $next) {
-          # 所有候选桶本轮都探针失败：清空记录，进长冷却，之后从第一个桶重新试（额度可能按天刷新）
+          # 没有可切的桶：要么都被 CFST_QUOTA_SKIP_BUCKETS 排除，要么本轮都探针失败。
+          # 清空失败记录并进长冷却（额度可能按天刷新，过会儿从头再试）。
+          # 这里**不再触发连接回收**（2026-12-16）：出口没发生任何变化，断开重连只是把约 30 次
+          # TLS 握手再烧一遍——而"回收"的意义只在于让老连接离开旧出口。
+          $skipped = @($BucketOrder | Where-Object { $SkipBuckets -contains $_ })
+          $failed  = @($BucketOrder | Where-Object { $failedBuckets.ContainsKey($_) -and $SkipBuckets -notcontains $_ })
           $failedBuckets.Clear()
           $lastAbortAt = Get-Date
-          Write-Log ("[ABORT] 所有桶本轮都探针失败（{0}），清空记录，冷却 {1}s 后从头再试" -f ($BucketOrder -join '/'), $CooldownSec)
-          $recycleReason = '所有桶本轮都失败'
+          Write-Log ("[ABORT] 没有可切的桶（跳过名单={0} 本轮失败={1} 当前={2}），清空失败记录，冷却 {3}s 后从头再试；出口未变，不做连接回收" -f `
+            $(if ($skipped.Count) { $skipped -join ',' } else { '-' }), $(if ($failed.Count) { $failed -join ',' } else { '-' }), $prev, $CooldownSec)
+          $recycleReason = $null
         } else {
           Write-Log ("[TRIGGER] 额度耗尽：{0} -> {1}，开始切换" -f $prev, $next)
           # 硬判据：目标桶的隧道口必须在监听。出口 IP 拿不到只降级为警告

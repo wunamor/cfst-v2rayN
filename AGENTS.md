@@ -24,7 +24,7 @@ CFST/
 ├─ README.md             人读手册（部署、排障、用法）
 ├─ docs/
 │   ├─ modules.md        13 个模块的职责、参数、坑
-│   ├─ bugs.md           16 条历史 Bug（现象/根因/修法/教训）
+│   ├─ bugs.md           17 条历史 Bug（现象/根因/修法/教训）
 │   └─ conventions.md    工程约定、DPI 对抗实测数据、编码与任务约束
 ├─ scripts/              15 个脚本（扁平，不再嵌套）
 ├─ data/                 运行产物与订阅（不入库；v2rayN 从这里拉）
@@ -64,6 +64,7 @@ CFST/
 8. **熔断/降级严格按桶、绝不全局一刀切**；回退目标必须是"有额度的那条"（额度主机首字节超时先同桶重试隧道，全失败才直连）。
 9. **判据必须来自内核实际在跑的配置**（`binConfigs\config.json`），不是台账、不是 `guiConfigs`、不是进程新不新。判断"某项优化是否有效"前，先确认 `data\mux_health.log` 里 `alive > 0`（`newconn=0` 只有在 `alive>0` 时才有意义）。
 10. **禁止在流水线里加"用真实 SNI 逐个复核节点"**——单次不触发，成批复核就是团灭特征。
+11. **承担周期性维护的常驻进程必须有外部看护，且不能静默死亡**：隐藏启动（wscript）+ `$ErrorActionPreference='Stop'` + 无 stderr 落盘 = 死了毫无痕迹。心跳保活此前既无 `trap` 又无人监管，一死 8 小时，连带香港桶不再重载配置——隧道用的还是换血前那批烧掉的 IP，最终伪装成"额度用完"（见 `docs\bugs.md` #17）。现在：脚本级 `trap` 落 `keepalive_crash.log`，进程级看护在 `Watch-OpencodeProxy.ps1`。
 
 ## 判据速查
 
@@ -76,11 +77,12 @@ CFST/
 | 当前额度桶 | `data\quota_active` |
 | 额度守护状态 | `powershell -File scripts\Watch-Quota.ps1 -Status` |
 | opencode 代理状态 | `powershell -File scripts\Set-OpencodeProxy.ps1 -Action Status -Probe` |
+| 心跳进程是否活着 | `Get-CimInstance Win32_Process -Filter "Name='powershell.exe'"` 找 `Keep-Mux-Alive`；崩溃原因看 `data\keepalive_crash.log`，看护重启记录看 `data\keepalive_restart.state` |
 | 订阅有没有真正生效 | 对比 `guiConfigs\*.json` / `binConfigs\config.json` / `data\surviving_ips.txt` 的 IP 集合与 mtime |
 
 ## 文档索引
 
 - **模块细节、参数、实现坑** → `docs\modules.md`
-- **历史 Bug（16 条，含判据教训）** → `docs\bugs.md`
+- **历史 Bug（17 条，含判据教训）** → `docs\bugs.md`
 - **工程约定、DPI 对抗实测数据、源站部署、计划任务约束** → `docs\conventions.md`
 - **部署与日常操作** → `README.md`

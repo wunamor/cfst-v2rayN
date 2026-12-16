@@ -43,6 +43,38 @@
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = Split-Path $PSScriptRoot -Parent
 
+# ============================================================================
+# 静默死亡守卫（2026-12-16 新增，勿删）
+# 本脚本此前"死了但不留痕迹"：$ErrorActionPreference=Stop + wscript 隐藏启动（无控制台、
+# stderr 不落盘），任何一次异常（Get-NetTCPConnection 抖动、读到半写的 JSON、句柄失效）都会
+# 让心跳整体消失，mux_health.log 最后一行停在 11:12，而没人知道。
+# 后果比"没保活"更严重：香港桶的配置漂移检测也在这个循环里，于是 15:05 换血的新 IP 从没进入
+# xray（实测到 19:24 它仍在连 10:13 那批已烧掉的边缘 IP）→ 隧道每条连接首字节超时 → shim 只能
+# 兜底直连 → 用户看到"免费额度用完"，而 HK 其实还有额度。
+# 现在：异常先落盘（含脚本行号与调用栈），然后继续跑；连续 20 次才放弃，放弃也写原因。
+$script:trapHits = 0
+trap {
+  $script:trapHits++
+  try {
+    $enc = New-Object System.Text.UTF8Encoding $false
+    $where = '?'
+    if ($_.InvocationInfo) { $where = "$($_.InvocationInfo.ScriptName):$($_.InvocationInfo.ScriptLineNumber)" }
+    $msg = if ($_.Exception) { "$($_.Exception.GetType().FullName): $($_.Exception.Message)" } else { 'unknown' }
+    $crash = Join-Path $ProjectRoot 'data\keepalive_crash.log'
+    if ((Test-Path $crash) -and ((Get-Item $crash).Length -gt 1MB)) { Move-Item -LiteralPath $crash "$crash.1" -Force }
+    [System.IO.File]::AppendAllText($crash,
+      ((Get-Date).ToString('yyyy-MM-dd HH:mm:ss') + "  [CRASH#$($script:trapHits)] $where  $msg`r`n$($_.ScriptStackTrace)`r`n"), $enc)
+    Write-Host "[CRASH#$($script:trapHits)] $where $msg"
+    Write-Health "[CRASH#$($script:trapHits)] $where $msg（完整栈见 data\keepalive_crash.log）"
+  } catch { }
+  if ($script:trapHits -ge 20) {
+    try { Write-Health '[ABORT] 连续异常 20 次，心跳放弃运行（原因见 data\keepalive_crash.log）' } catch { }
+    break
+  }
+  Start-Sleep -Seconds 3
+  continue
+}
+
 # .env：已有环境变量优先（与 Main.ps1 的优先级一致）
 $envFile = Join-Path $ProjectRoot '.env'
 if (Test-Path $envFile) {
@@ -241,6 +273,8 @@ $winNewConn = 0
 $pausedReason = ''   # '' = 在跑；'profile' = 配置不是 mux；'direct' = 隧道没在用（热点等）
 $lastReloadTry = [datetime]::MinValue
 $lastHkStartTry = [datetime]::MinValue
+# 暂停期间维护香港隧道的节流戳（2026-12-16）：心跳暂停不等于 HK 桶不需要换血
+$lastHkDriftTry = [datetime]::MinValue
 
 function Test-MuxProfileActive {
   # 读不到 / 解析失败时一律返回 $true：宁可继续心跳，也不要因为守卫误判而静默停摆
@@ -346,6 +380,30 @@ function Restart-HkTunnel {
   }
 }
 
+# 香港桶配置漂移维护：配置文件比 xray 进程新（换血）或进程没了 → 重启实例，并重建指纹表。
+# 抽成函数是因为它必须**同时**在"正常运行"和"心跳暂停"两条路径上执行（2026-12-16）：
+# hk-a/hk-b 走本机独立 xray，与 v2rayN 挂哪个节点、当前是否热点无关；原先只在未暂停路径里
+# 调用，于是心跳一暂停（或在热点上），换血的新 IP 就永远进不了隧道，表现为"隧道全超时 →
+# shim 兜底直连 → 看起来像额度用完"。
+# 副作用：可能重启 xray 实例（约 5 秒）、改写 $nodeIps / $tuples / $winNewConn。
+function Update-HkTunnelIfDrifted {
+  if ($script:bucket -eq 'us') { return $false }
+  if (-not (Test-HkDrift)) { return $false }
+  Write-Host "[RELOAD] 香港桶配置漂移，重启 xray 实例（bucket=$($script:bucket)）"
+  Write-Health "[RELOAD] 香港桶配置漂移（配置 mtime > 进程启动时间，或进程不存在），重启实例"
+  if (Restart-HkTunnel) {
+    $fresh = Get-NodeIpsForBucket $script:bucket
+    # 必须用 $script: 前缀：PowerShell 里函数内的裸赋值只作用于函数局部作用域，
+    # 直接写 $nodeIps 会让主循环继续用旧的节点集合，判据（newconn/alive）当场失真。
+    $script:nodeIps = $fresh
+    $script:tuples = @{}
+    $script:winNewConn = 0
+    Write-Health "[ROTATE] 香港隧道已重启（节点 $($fresh.Count) 个），指纹表重建（下一轮 newconn = 换血成本）"
+  }
+  Start-Sleep -Seconds 2
+  return $true
+}
+
 while ($true) {
   # 每轮开头读一次额度桶（一次小文件读取）。切桶由外部写 data\quota_active 触发，
   # 这里只跟随：换端口、换节点集合、重建指纹表，绝不重启任何进程。
@@ -406,6 +464,15 @@ while ($true) {
         }
         $pausedReason = $pauseReason
       }
+      # 暂停 ≠ 香港桶可以放着不管（2026-12-16 修复，勿回退）：漂移检测原先排在这个 continue
+      # 之后，于是心跳一暂停，换血的新 IP 就永远进不了 HK 隧道——实测 xray 从 10:13 跑到 19:24
+      # 用的还是 10:13 那批已烧掉的边缘 IP（进程在连的 3 条连接 0 条命中 15:05 的新列表），
+      # HK 明明还有额度却整条路不通，只能被兜底到已耗尽的直连出口，表现成"有时正常有时限额"。
+      if ($bucket -ne 'us' -and ((Get-Date) - $lastHkDriftTry).TotalSeconds -ge 300) {
+        $lastHkDriftTry = Get-Date
+        Write-Health '[MAINTAIN] 心跳暂停中，仍检查香港桶配置漂移（HK 隧道与 v2rayN 挂哪个节点无关）'
+        Update-HkTunnelIfDrifted | Out-Null
+      }
       # 暂停期间每 60 秒刷新一次，明确告诉 shim"没有在测"（shim 读到 paused 会退回只看端口）
       Write-TunnelHealth 0 0 0 'paused' $bucket
       Start-Sleep -Seconds 60
@@ -444,19 +511,8 @@ while ($true) {
         }
       }
     } else {
-      # 香港桶：配置文件比 xray 进程新（换血）或进程没了 → 重启实例。
-      if (Test-HkDrift) {
-        Write-Host "[RELOAD] 香港桶配置漂移，重启 xray 实例（bucket=$bucket）"
-        Write-Health "[RELOAD] 香港桶配置漂移（配置 mtime > 进程启动时间，或进程不存在），重启实例"
-        if (Restart-HkTunnel) {
-          $fresh = Get-NodeIpsForBucket $bucket
-          $nodeIps = $fresh
-          $tuples = @{}
-          $winNewConn = 0
-          Write-Health "[ROTATE] 香港隧道已重启（节点 $($fresh.Count) 个），指纹表重建（下一轮 newconn = 换血成本）"
-        }
-        Start-Sleep -Seconds 2
-      }
+      # 香港桶：交给统一的漂移维护（含重启后重建指纹表）
+      Update-HkTunnelIfDrifted | Out-Null
     }
   }
 

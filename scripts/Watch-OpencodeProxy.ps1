@@ -135,6 +135,17 @@ $GiveUpSeconds     = Get-IntEnv 'CFST_SHIM_GIVEUP' 1800
 $stateFile         = Join-Path $ProjectRoot 'data\shim_restart.state'
 $sampleFile        = Join-Path $ProjectRoot 'data\resource_sample.csv'
 
+# ---- 心跳保活看护（2026-12-16 新增）----
+# 心跳进程此前没有任何监管：实测 11:20 静默死亡，8 小时无人发现，连带香港桶不再换血。
+$modeFile          = Join-Path $ProjectRoot 'data\proxy_mode'
+$healthFile        = Join-Path $ProjectRoot 'data\tunnel_health'
+$kaStateFile       = Join-Path $ProjectRoot 'data\keepalive_restart.state'
+$KaRestartGap      = Get-IntEnv 'CFST_KEEPALIVE_RESTART_GAP' 300
+$KaMaxRestarts     = Get-IntEnv 'CFST_KEEPALIVE_MAX_RESTARTS' 3
+$KaGiveUpSeconds   = Get-IntEnv 'CFST_KEEPALIVE_GIVEUP' 1800
+$KaCheckEvery      = Get-IntEnv 'CFST_KEEPALIVE_CHECK_EVERY' 6   # 每 N 轮查一次进程（默认 6 轮 ≈ 60s）
+$KaWatchOff        = ($env:CFST_KEEPALIVE_WATCH -eq '0') -or ($env:CFST_KEEPALIVE -eq '0')
+
 function Test-PortListening([int]$Port) {
   try { return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) }
   catch { return $false }
@@ -178,10 +189,11 @@ function Test-ShimHealthy {
 # 重启状态（落盘，守护重启后不会忘记"刚重启过"）
 # ---------------------------------------------------------------------------
 function Read-RestartState {
+  param([string]$Path = $stateFile)
   $st = [pscustomobject]@{ LastRestart = 0; FailStreak = 0; GiveUpUntil = 0 }
   try {
-    if (Test-Path $stateFile) {
-      foreach ($line in Get-Content $stateFile -ErrorAction Stop) {
+    if (Test-Path $Path) {
+      foreach ($line in Get-Content $Path -ErrorAction Stop) {
         $kv = $line.Split('=', 2)
         if ($kv.Count -ne 2) { continue }
         $v = 0
@@ -197,20 +209,20 @@ function Read-RestartState {
   return $st
 }
 
-function Write-RestartState($st) {
+function Write-RestartState($st, [string]$Path = $stateFile) {
   try {
     $text = "last_restart=$($st.LastRestart)`nfail_streak=$($st.FailStreak)`ngiveup_until=$($st.GiveUpUntil)`n"
-    [System.IO.File]::WriteAllText($stateFile, $text, $utf8NoBom)
+    [System.IO.File]::WriteAllText($Path, $text, $utf8NoBom)
   } catch { }
 }
 
 # 探针恢复正常后清零失败计数，让下一次故障重新获得完整的重启预算。
-function Reset-RestartState {
-  $st = Read-RestartState
+function Reset-RestartState([string]$Path = $stateFile) {
+  $st = Read-RestartState -Path $Path
   if ($st.FailStreak -ne 0 -or $st.GiveUpUntil -ne 0) {
     $st.FailStreak = 0
     $st.GiveUpUntil = 0
-    Write-RestartState $st
+    Write-RestartState $st -Path $Path
   }
 }
 
@@ -256,6 +268,70 @@ function Invoke-ShimRestartIfAllowed {
   Write-RestartState $st
   Write-WatchLog ("[RESTART] shim 连续 2 次探针无响应，已杀 pid={0}；本轮第 {1}/{2} 次重启" -f $killed, $st.FailStreak, $MaxRestarts)
   return 'restart'
+}
+
+# ---------------------------------------------------------------------------
+# 心跳保活看护（2026-12-16 新增）
+# 背景：Keep-Mux-Alive.ps1 由 wscript 隐藏启动，原先既没有 trap 也没有任何监管——实测它
+# 11:20 静默死亡，8 小时无人发现。后果不只是"没保活"：**香港桶的配置漂移检测就在这个循环里**，
+# 于是 15:05 换血的新 IP 从没进入 HK xray（它到 19:24 仍在连 10:13 那批已烧掉的边缘 IP），
+# 隧道每条连接首字节超时 → shim 兜底直连 → 用户看到"免费额度用完"，而 HK 其实还有额度。
+# 判据用"进程在不在"而不是"快照新不新"：心跳被守卫暂停时进程仍活着并每 60s 写 paused，
+# 那种情况下不该重启（重启也只会立刻再暂停，白烧一次握手）。
+# ---------------------------------------------------------------------------
+function Test-KeepAliveRunning {
+  $pat = 'Keep-Mux-' + 'Alive.ps1'   # 拆开拼，避免本脚本自己的命令行被匹配
+  $p = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+         Where-Object { $_.CommandLine -like "*$pat*" -and $_.ProcessId -ne $PID })
+  return ($p.Count -gt 0)
+}
+
+# 心跳没了就重新拉起。副作用：可能启动一个隐藏 powershell 进程、写 data\keepalive_restart.state。
+function Invoke-KeepAliveWatch {
+  if ($KaWatchOff) { return }
+
+  # 隧道当前没在用就不该有心跳：proxy_mode=direct（多半是手机热点）时心跳自己的守卫会暂停，
+  # 此时"没有活跃心跳"是正常状态，强行拉起只会白烧手机流量。读不到按"需要心跳"处理。
+  $mode = ''
+  try { $mode = ([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower() } catch { }
+  if ($mode -and $mode -ne 'proxy') { return }
+
+  if (Test-KeepAliveRunning) {
+    Reset-RestartState -Path $kaStateFile
+    return
+  }
+
+  $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $st = Read-RestartState -Path $kaStateFile
+  if ($epoch -lt $st.GiveUpUntil) { return }
+  if (($epoch - $st.LastRestart) -lt $KaRestartGap) { return }
+
+  $st.LastRestart = $epoch
+  $st.FailStreak = $st.FailStreak + 1
+  if ($st.FailStreak -ge $KaMaxRestarts) { $st.GiveUpUntil = $epoch + $KaGiveUpSeconds }
+  Write-RestartState $st -Path $kaStateFile
+
+  $age = 'no-file'
+  try {
+    if (Test-Path $healthFile) {
+      $sec = ((Get-Date) - (Get-Item $healthFile).LastWriteTime).TotalSeconds
+      if ($sec -lt 0) { $sec = 0 }
+      if ($sec -gt 2147483) { $sec = 2147483 }
+      $age = [int]$sec
+    }
+  } catch { }
+
+  $vbs = Join-Path $ProjectRoot 'Start-KeepAlive.vbs'
+  if (-not (Test-Path $vbs)) {
+    Write-WatchLog ("[WARN] 找不到 $vbs，无法拉起心跳保活")
+    return
+  }
+  try {
+    Start-Process -FilePath 'wscript.exe' -ArgumentList ('"' + $vbs + '"') -WindowStyle Hidden | Out-Null
+    Write-WatchLog ("[KEEPALIVE] 心跳进程不在（proxy_mode={0}，tunnel_health {1}s 未更新），已拉起 Start-KeepAlive.vbs（第 {2}/{3} 次）" -f $(if ($mode) { $mode } else { '?' }), $age, $st.FailStreak, $KaMaxRestarts)
+  } catch {
+    Write-WatchLog ("[WARN] 拉起心跳失败：{0}" -f $_.Exception.Message)
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -307,7 +383,7 @@ $lastCoolLog = [datetime]::MinValue
 
 $ConfirmSamples = Get-IntEnv 'CFST_NET_CONFIRM_SAMPLES' $ConfirmSamples
 $ChangeHoldSec = Get-IntEnv 'CFST_NET_CHANGE_HOLD' $ChangeHoldSec
-Write-WatchLog ("[START] 间隔 {0}s，校园 SSID={1}，每轮功能探针 127.0.0.1:{2}，身份确认 {3} 次/切换冷却 {4}s" -f $Interval, $(if ($env:CFST_OPENCODE_CAMPUS_SSID) { $env:CFST_OPENCODE_CAMPUS_SSID } else { 'ZJPU-WLAN（默认）' }), $ShimPort, $ConfirmSamples, $ChangeHoldSec)
+Write-WatchLog ("[START] 间隔 {0}s，校园 SSID={1}，每轮功能探针 127.0.0.1:{2}，身份确认 {3} 次/切换冷却 {4}s，心跳看护每 {5} 轮（{6}）" -f $Interval, $(if ($env:CFST_OPENCODE_CAMPUS_SSID) { $env:CFST_OPENCODE_CAMPUS_SSID } else { 'ZJPU-WLAN（默认）' }), $ShimPort, $ConfirmSamples, $ChangeHoldSec, $KaCheckEvery, $(if ($KaWatchOff) { '已关闭' } else { "启用，冷却 ${KaRestartGap}s/上限 $KaMaxRestarts" }))
 
 while ($true) {
   $name = Get-NetworkName
@@ -374,6 +450,10 @@ while ($true) {
       Write-WatchLog ("[PROBE] shim 127.0.0.1:{0} 无响应（连续 {1}/2 次）" -f $ShimPort, $probeFails)
     }
   }
+
+  # 心跳保活看护（2026-12-16）：每 KaCheckEvery 轮查一次进程在不在，没了就静默拉起。
+  # 放在 shim 探针之后、net-change 判定之后，保证每轮都会执行（不依赖 needRun）。
+  if ($KaCheckEvery -gt 0 -and ($round % $KaCheckEvery) -eq 0) { Invoke-KeepAliveWatch }
 
   # 手动锁定（2026-12-11）：data\proxy_manual 存在时，网络变化不再触发自动改写。
   # 只拦 net-change；shim 挂了（reason=shim-hung/retry）仍要走 AutoDetect 把它捞回来。

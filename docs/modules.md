@@ -119,6 +119,12 @@
 
 两个"读"守卫都是**读不到就放行**（宁可多跑也不要静默停摆）。
 
+**暂停期间仍维护 HK 隧道（2026-12-16 修复）**：`Update-HkTunnelIfDrifted` 在暂停分支 `continue` **之前**也会调用（每 300s 一次）。因为 hk-a/hk-b 走本机独立 xray，**与 v2rayN 挂哪个节点、是否在热点无关**——原结构下心跳一暂停（或一死），换血的新 IP 就永远进不了 HK 隧道，表现为"隧道全超时 → shim 兜底直连 → 看起来像额度用完"（见 `bugs.md` #17）。该函数改写主循环变量时必须用 `$script:nodeIps` / `$script:tuples` / `$script:winNewConn`：PowerShell 里函数内的裸赋值只作用于函数局部作用域。
+
+**静默死亡守卫**：脚本级 `trap` 把异常（含脚本行号与 `ScriptStackTrace`）写进 `data\keepalive_crash.log`（>1MB 轮转）并在 `mux_health.log` 留一行，然后继续跑；连续 20 次才放弃。此前 `$ErrorActionPreference='Stop'` + wscript 隐藏启动 = 死得毫无痕迹。
+
+**看护**：本进程由 `Watch-OpencodeProxy.ps1` 监管（见该模块"心跳看护"），不再依赖"它自己会一直活着"。
+
 **已知边界**：若哪天用非 `ZJPU-WLAN` 的 SSID（或读不到网络身份的有线）上校园网，`proxy_mode` 会保持上一次的 `direct` → 心跳误停；此时把该 SSID 加进 `CFST_OPENCODE_CAMPUS_SSID` 即可。
 
 由根目录 `Start-KeepAlive.vbs` 静默启动，并已挂进用户启动目录（`Start-KeepAlive.vbs.lnk` → `wscript.exe`，无窗口）；`CFST_KEEPALIVE=0` 可关闭。代价：约 5 req/s 的 204 探测流量（百 MB/天量级）。
@@ -204,6 +210,14 @@
 **手动锁定**：`data\proxy_manual` 存在时，`reason=net-change` 分支直接记 `[MANUAL] skip auto-switch` 并跳过 AutoDetect（`shim-hung` / `retry` 仍照常走 AutoDetect，自愈不受影响）。
 
 **网络身份去抖**：实测一次切网在 1 分钟内被读成 4 种身份（`ZJPU-WLAN → 未识别 → lyc-phone → ZJPU-WLAN`），每次都改写 `proxy_mode`，于是 `Keep-Mux-Alive` 反复 `[PAUSE]/[RESUME]`——**一次 RESUME 实测 `newconn=96`**。现在：新名字要连续读到 `CFST_NET_CONFIRM_SAMPLES`（默认 2）次、且距上次切换超过 `CFST_NET_CHANGE_HOLD`（默认 120s）才动手，否则只记 `[HOLD] net=... 样本 1/2 冷却剩余 Ns`；`未识别` / `Unidentified` 视为**不是网络身份**（以前会被当成"非校园"→ 写 direct 把隧道关掉）。`[START]` 行会打印这两个参数。
+
+**心跳看护（2026-12-16 新增）**：每 `CFST_KEEPALIVE_CHECK_EVERY`（默认 6 轮 ≈ 60s）查一次 `Keep-Mux-Alive.ps1` 进程在不在，没了就 `wscript.exe Start-KeepAlive.vbs` 静默拉起。
+
+- **判据是"进程在不在"，不是 `tunnel_health` 新不新**：心跳被守卫暂停时进程仍活着并每 60s 写 `paused`，那种情况下重启只会让它再暂停一次，白烧握手。
+- `proxy_mode=direct` 时不动手（热点本来就不该跑心跳）；读不到 mode 按"需要心跳"处理。
+- `CFST_KEEPALIVE=0` 或 `CFST_KEEPALIVE_WATCH=0` → 看护自动失效（不与用户对着干）。
+- 节流与止损沿用 shim 那一套：`CFST_KEEPALIVE_RESTART_GAP`（300s）/ `CFST_KEEPALIVE_MAX_RESTARTS`（3）/ `CFST_KEEPALIVE_GIVEUP`（1800s），状态落盘 `data\keepalive_restart.state`（`last_restart/fail_streak/giveup_until`，无 BOM），心跳恢复后清零。
+- **为什么必须有**：此前心跳是"自愈孤儿"——它一死不仅没了保活，HK 桶的配置漂移检测也一起停摆；实测死了 8 小时无人发现（见 `bugs.md` #17）。
 
 ## scripts\Proxy-Shim.py
 
@@ -336,6 +350,16 @@ opencode 免费额度耗尽时自动换源 IP。
 | `Get-ShimPathSince` | 探针期间 shim 日志里 `bucket=<目标桶>` 有几条 `[proxy]`、几条 direct |
 
 **不可归因的失败不进 `$failedBuckets`**，只回滚 + 短冷却，避免把好桶永久拉黑。
+
+**轮换的三条约束（2026-12-16 加）**：
+
+| 约束 | 做法 | 原因 |
+|---|---|---|
+| **永不切到自己** | `Get-NextBucket` 遇到 `$cand -eq $Current` 直接跳过 | 实测日志 `[TRIGGER] 额度耗尽：hk-a -> hk-a`：出口没变却照样回收连接 + 做探针，白烧约 30 次握手，还把 `lastSwitchAt` 刷掉 |
+| **跳过名单** | `CFST_QUOTA_SKIP_BUCKETS`（逗号分隔）里的桶不参与候选；`-Status` 与 `[START]` 都会打印名单 | 免费额度按出口 IP 计、通常次日才刷新。已确认耗尽的桶（本机 = `us`）每次都白做一轮"探针 + 回收"，拖慢真正的自救 |
+| **无候选就不回收** | `if (-not $next)` 分支不再调 `Invoke-ShimRecycle`，只清失败记录 + 长冷却 | 回收的意义是"让老连接离开旧出口"；出口没变时重连纯属浪费（且会立刻撞下一次 `[FIRSTBYTE]`） |
+
+**`CFST_QUOTA_MODEL` 必须是模型 ID，不是显示名**：`opencode/deepseek-v4.1-flash-free`。模型列表页上的名字带日期后缀（如 `DeepSeek V4.1 Flash 1214 Free`），填显示名会让探针永远失败、把**好桶**误判成"仍然耗尽"。改这一项后必须重启额度守护（它只在启动时读一次）。
 
 典型日志链：
 
