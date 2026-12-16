@@ -1,0 +1,205 @@
+# 历史 Bug（勿回退）
+
+按发现顺序排列。每条记「现象 / 根因 / 修法 / 教训」。改动相关代码前先扫一遍本文件，很多"优化"都是把已经踩过的坑重新踩一遍。
+
+---
+
+## 1. `ParseCIDR err invalid CIDR address: 8.35.211.0/24`
+
+**根因**：PowerShell 的 `Out-File -Encoding utf8`、`[System.IO.File]::WriteAllText($p,$s,[Text.Encoding]::UTF8)` 以及 `New-Item` 默认都会写入 **UTF-8 BOM (EF BB BF)**。Go 的 `net.ParseCIDR` 把 BOM 当作 IP 的一部分，报错的其实是"隐形 BOM + 正常 IP"。
+
+**修法**：**所有供 `cfst.exe` / v2rayN 消费的 data 文件，一律用无 BOM 编码器写入**：
+
+```powershell
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
+[System.IO.File]::WriteAllText($path, ($lines -join "`n"), $utf8NoBom)
+```
+
+**验证**：`certutil -encodehex data\ip.txt` 首三字节不得是 `ef bb bf`。
+
+**教训**：**脚本源码要 BOM，输出数据不要 BOM**，两者方向相反，别记反。
+
+## 2. `cfst.exe` 执行完要求"按下回车键"，阻塞 Main 后续步骤
+
+**根因**：cfst.exe v2.3.5 结尾固定调用 `fmt.Scanln` 等待回车；`Start-Process -NoNewWindow` 会继承控制台 stdin，照样卡住。
+
+**修法**：`'' | & $exePath ...` —— 用管道向子进程 stdin 喂一个空行，`Scanln` 立即返回，进程退出；`&` 本身同步等待，保证串行（cfst 完成后才走后续逻辑）。**不要用 `Start-Process -Wait`，也不要用 `ReadToEnd()`**（输出重定向会死锁）。
+
+## 3. 控制台中文乱码
+
+**根因**：`.ps1` 源文件被保存为"无 BOM 的 UTF-8"，Windows PowerShell 5.1 会按 ANSI(GBK) 解码源码导致乱码。
+
+**修法**：**所有 `.ps1` 源文件必须保存为"带 BOM 的 UTF-8"**（与 data 数据文件相反）。脚本内的输出信息避免使用 emoji（GBK 码页下必花屏），统一改用 `[OK]` / `[FAIL]` / `[RUN]` / `[DONE]` / `[ABORT]` 标记。
+
+## 4. 代理（TUN 模式）污染优选测速
+
+**分析**：`cfst.exe` 用 Go 裸 TCP 直连 `IP:443`，**不读取**系统代理 / PAC / `HTTP_PROXY` 环境变量，因此 v2rayN 的规则模式、全局模式（系统代理）都不影响测速。唯一例外是 **TUN/透明代理虚拟网卡**（v2rayN TUN、Clash TUN 等），它在路由层劫持全部流量，使测得的"延迟"实为到代理服务器的延迟，无人值守时会静默产出失真订阅。
+
+**修法**：`Ping-IP.ps1` 开头有"代理守卫"——检查默认路由 `0.0.0.0/0` 所在网卡是否为 TUN 类（`InterfaceDescription`/`Name` 匹配 `wintun|utun|tap|tun`），命中即 `[ABORT] exit 1`；确知无碍可加 `-AllowTransparentProxy` 强制继续。系统代理仅打 `[INFO]` 提示不拦截。
+
+日常挂机建议 v2rayN 用 PAC/规则模式而非 TUN 模式。Fetch 步骤走系统代理下载 CIDR 文本属正常，不影响测速。
+
+## 5. `ConvertTo-Json` 把 `Get-Content` 的附加属性一起序列化，计划任务内存涨到 10 GB 且永不结束
+
+**现象**：计划任务跑到 Gen-Sub 后不退出，`powershell.exe` 单核 100%、内存一路涨到 10 GB，订阅与台账都停止更新，且**没有任何报错**（无人值守时完全静默）。
+
+**根因**：`Get-Content` 返回的字符串带 `PSPath` / `PSDrive` / `Provider` 等 **PSNoteProperty**。把它塞进 `ConvertTo-Json` 时，PowerShell 5.1 会把这些属性**连 PowerShell 自身的程序集元数据一起递归序列化**——实测单个 outbound 从约 700 字节膨胀到 **2.25 MB**（JSON 里能看到 `System.Management.Automation.dll`、`ModuleVersionId` 等），30 个 outbound 的整份配置序列化 CPU 打满、内存 GB 级增长且长时间不返回。
+
+**修法**：拼 JSON 的数据一律用**干净字符串**——`Get-Content ... | ForEach-Object { $_.Trim() }`（`.Trim()` 返回新实例、不带附加属性），关键字段再 `[string]` 强转兜底；并在 `Gen-Sub.ps1` 里加体积守卫（单个 outbound > 4000 字符、或整份 > 200000 字符、或含 `PSPath` 即 `[FAIL] exit 1`），把"静默卡死"变成"立刻失败"。
+
+**排查手段**：`ConvertTo-Json -InputObject <单个对象> -Compress` 打印长度，正常 < 1000；异常时把前 700 字符打出来就能看到 `PSPath`/`PSDrive`。
+
+**注意**：pwsh 7 不复现（序列化规则不同），**必须用 `powershell.exe` 5.1 验证**——计划任务跑的就是 5.1。
+
+## 6. 心跳日志报 `ok=1/30`，其实 29/30 成功——两处输出污染把"成功"读成"失败"
+
+**现象**：`Keep-Mux-Alive.ps1` 在校园网里每轮 `ok=1/30`、轮轮撞 `--max-time`，`backoff` 一路涨到 8，看起来像"心跳方案根本跑不通"。差点据此否掉整个方案。
+
+**根因 A**：curl 的 `-o` **只对它后面紧跟的那一个 URL 生效**。`-o NUL` 只写一次 + 30 个 URL 时，后 29 个的响应体（源站那句 `handshake error: bad "Upgrade" header`）全吐进 stdout，和 `-w` 的状态码粘成一行，于是"整行等于 400"的匹配只有第一行命中。
+
+**根因 B**：`Start-Process -ArgumentList` 在 PowerShell 5.1 下**不会给含空格的元素加引号**，`-H 'Connection: close'` 被拆成 `-H Connection:` 加一个位置参数 `close`，curl 把 `close` 当成第 4 个 URL（症状是结果里凭空多一行 `000`）。
+
+**修法**：每个 URL 前面各配一对 `-o NUL`；参数里有空格就用显式双引号包起来，或改用 `& $exe $args`（调用操作符会正确引用）。
+
+**连带教训**：`newconn` 这类"判据型计数"必须能自证真伪。修完后同一批连接连续 26 轮 `newconn=0`，才确认之前是统计错、不是链路坏。另外指纹表**只能在节点集合真的变化（换血）时清空**，无条件按轮次清会重新计入同一批连接，造出 `newconn=30` 的假重连。
+
+## 7. v2rayN 更新了订阅，内核却一直在跑旧 IP —— 6 小时换血形同虚设
+
+**现象**：`data\surviving_ips.txt` 09:01 换血、`guiConfigs\<uuid>.json`（v2rayN 下载的配置）10:02 已经是新 IP 且与台账 30/30 一致，但 `binConfigs\config.json`（内核实际在跑）停在 08:32、与台账交集 **0/30**；`xray.exe` 从 08:32 起就没换过进程。
+
+**根因**：v2rayN 对 `ConfigType=Custom` 的整包配置订阅，**只把新内容写进 `guiConfigs`，不会重新应用到运行中的内核**。日志里三次 `Execute update subscription` → `Update subscription end`，但只有第一次顺带重载了内核。
+
+**后果**：新 IP 进了订阅、也被记进 `burned_ips.txt` 冷却，却一次都没被使用 → 冷却池每天白烧 3/4。
+
+**修法**：`scripts\Reload-Core.ps1` 做漂移检测并**重启 v2rayN**（提权任务 `CFST-Reload-Core`），由 `Keep-Mux-Alive.ps1` 每 10 轮触发。详见 `modules.md`。
+
+**教训**：**判据必须来自"内核实际在跑的东西"**。同一处 bug 还让心跳的 `alive`/`newconn` 恒为 0（按台账过滤连接），看起来像"零握手"其实是"根本没在数"——`newconn=0` 只有在 `alive>0` 时才有意义。
+
+**排查手段**：`guiConfigs\*.json`、`binConfigs\config.json`、`data\surviving_ips.txt` 三者的节点 IP 集合与修改时间对齐一遍，一眼看出断点在哪一环。
+
+## 8. 用"改环境变量 + 重启服务"做网络自动切换，赢不了进程环境的竞态
+
+**现象**：守护日志 14:00:19 明明写了 `[RESTART] opencode 后台服务：ok（pid 26244 → 23712）`，但 14:12 实测活着的 `serve` 是 pid 22804（**ppid=6324**，即那个 13:59:24 就启动的 opencode 客户端），它的 `HTTPS_PROXY` 还是校园时代的 `127.0.0.1:10808`，且真有 2 条连接到 10808 —— 切到热点后照样绕隧道。
+
+**根因**：进程环境在**启动那一刻定格**。守护改完 `HKCU\Environment` 去重启服务，但一个切网前就存在的客户端会按自己的旧环境把服务重新拉起来，谁赢看时序。重启只是缓解，不是消除。
+
+**修法**：**环境变量不再随网络变化**。`HTTPS_PROXY` 永久指向本地 `Proxy-Shim`，切换只写 `data\proxy_mode` 一行文本；shim 逐条连接决定直连还是转隧道。竞态从根上消失，也不再需要重启 opencode。
+
+**附带收获**：v2rayN 没起来时 shim 自动降级直连（`[FALLBACK]`），比原来"判定走隧道但端口没监听就 `exit 2` 干等 30 秒"更稳。
+
+**遗留教训**：`-Action Clear` 保留为逃生口；另外**别在会话里跑会重启 opencode 后台服务的命令**——它会连带打断当前 shell，实测迁移时就是这样中断的（改动其实已经落盘，先查 `HKCU\Environment` 和 shim 端口再决定要不要重跑）。
+
+## 9. 隧道"端口活着、CONNECT 也回 200"，但一个字节都不回 —— 开 v2rayN 就访问不了
+
+**现象**（2026-11-12）：校园网下开着 v2rayN（mux 配置）时 opencode 完全不可用，关掉 v2rayN 立刻正常。心跳日志给了硬证据：`[RESUME]` 之后 4 分钟内**一条 `[OK]` 都没有**（脚本每 10 轮写一行，连 10 轮都没跑完 = 每个请求都在撞 25s 超时），而同一时段 shim 正把 `opencode.ai` 的连接一条条交给隧道。
+
+**已排除的嫌疑**：30 个节点 IP 的 TCP 全通、TLS 也握得上（只是慢：握手 2.6~3.7s、吞吐 23KB/s，直连同一服务 55KB/s；TCP 只要 0.8ms —— 校园网有 SYN 代理在本地代答）；经 CF 边缘访问源站 WS 升级返回 101（源站活着）；台账与内核配置 30/30 一致；`TunModeItem.EnableTun=False`。
+
+**缺口在 shim**：它只在**隧道端口连不上**时降级直连，而"端口活着但不干活"时照样把连接交出去，然后 `pipe` 的 60 秒超时才收尸 —— opencode 自己 10s 就超时了。**`proxy` 模式的原语义是"无条件塞进隧道"，而校园网隧道是"时好时坏"，不是"要么通要么断"。**
+
+**修法**：两道闸（`CFST_TUNNEL_HEALTH_MIN_RATE` / `CFST_TUNNEL_HEALTH_MAX_AGE` / `CFST_TUNNEL_FIRSTBYTE_TIMEOUT`），后来演化成 `modules.md` 里的三闸体系。两道闸都是"读不到/过期/心跳暂停就放行"，只在有实测证据时降级。
+
+**教训**：**"端口在监听"不等于"链路能用"**。隧道可用性只能看心跳成功率或实际打开网页；而 shim 这种"唯一出口"组件必须在**单连接级别**也有超时兜底，不能只依赖统计口径。
+
+## 10. `opencode.ai` 两条 A 记录一活一死，Python 恰好把死地址排在第一位 —— 直连请求全变 502
+
+**现象**（2026-12-05，热点和校园网都复现）：`data\proxy_mode=direct` 时 `opencode.ai` / `models.opencode.ai` 一律超时或 502，`shim_proxy.log` 里连续出现 `[ERR] opencode.ai:443 [direct] TimeoutError`。但同一台机器手动 `curl` 同一域名有时又通，看起来像"时好时坏"。
+
+**根因**：`opencode.ai` 的 A 记录一条通（0.2s）、一条本网整段黑洞（TCP 直接超时），而 `getaddrinfo` 返回的顺序**死地址在前**。旧 `connect_direct` 就是 `asyncio.open_connection(host, port)`：按序试，第一个地址吃掉全部 15 秒预算，第二个根本没机会试 → 必然 `TimeoutError`。
+
+**修法**：`connect_direct` 改成**把所有解析出的地址并发连**（`CFST_ADDR_CONNECT_TIMEOUT` 3s/地址，先连上者胜），并把连败 2 次的 `(域名,IP)` 记 10 分钟冷却、排序时挪到最后。实测：死地址恰好 3.0s 放弃、活地址 0.2s 连上，`opencode.ai` 直连从"必超时"变成 200/2.0s；`direct` 模式下黑洞边缘还会触发 `[FALLBACK] 直连不可用 → 隧道`，说明对称回退也生效。
+
+**判据教训**：**"域名解析出多个地址"不等于"其中任一可用"**，遇到"连不上"先分辨是"目标被封"还是"挑错了地址"。验证手段：逐地址 `_connect_one()` 计时（死的应恰好等于 3.0s）、再打印 `getaddrinfo` 的原始顺序。
+
+## 11. 香港源站被 1Panel WAF 拦成 403「网站不存在」，看着像源站挂了
+
+**现象**（2026-12-05）：源站 nginx 手工加的 vhost 正常，`curl` 直连 443 却回 **403**，body 是 `1pwaf` 的 `unknown.html`（标题「网站不存在」）；一度怀疑 sing-box / `proxy_pass` 配错。
+
+**根因**：1Panel WAF 按 nginx `$server_name` 去 `1pwaf/data/conf/sites.json` 查站点，查不到就套 `unknownWebsite` 规则直接 403。手工写进 `conf.d` 的 vhost 不会自动登记到 WAF 的站点表。
+
+**修法**：`sites.json` 追加站点条目（`key`/`domains`/`host`），并建 `1pwaf/data/sites/<域名>/`（从现有站点复制 `config.json` + `rules/`）。1Panel 重写站点列表会冲掉这些条目，故用 `ensure-waf-site.py` + `cfst-hk-waf.timer`（60s，仅变更时 reload）自愈。
+
+**判据教训**：**源站 4xx 先分清是"应用回的"还是"WAF 回的"**——看响应体是不是 `1pwaf` 的 HTML、看 `1pwaf` 日志，比盯着 sing-box 配置猜快得多。另：`return 404` 在 rewrite 阶段短路、不触发 WAF，所以"某 path 正常、某 path 403"不是 path 写错。
+
+**环境备忘**：1Panel 容器 `1Panel-openresty-vo9N`（host 网络），reload 用 `docker exec 1Panel-openresty-vo9N nginx -s reload`；reload 对新增条目生效，删除需 restart 容器。
+
+## 12. shim 端口在监听、日志一行不写、客户端 ECONNREFUSED —— 事件循环卡死 3 分钟
+
+**现象**（2026-12-05 17:03）：VSCode 一次打进来 13 条 CONNECT 之后，`data\shim_proxy.log` 到 17:03:12 就再无新行；17:03:45 opencode 报 `Failed to fetch models.dev ... ECONNREFUSED`；10815 全程处于 LISTEN，`Watch-OpencodeProxy` 每 10 秒的端口检查一直判"健康"，直到用户手动杀掉 python 才恢复。
+
+**根因（现象已定位，当时的调用栈没抓到）**：**`ECONNREFUSED` 而不是 timeout，是 accept 队列被打满、事件循环不再 accept 的典型表现**；只有同步阻塞能让整个循环连一行日志都写不出来。旧实现热路径上有三处可疑同步调用：每条连接 `write_log` 都 `os.path.getsize` + `open/append/close`（且 `_rotate_log` 在锁外）、`print(flush=True)` 写隐藏控制台、每连接 `stat/open` 三个状态文件。
+
+**修法**：日志改队列 + 后台线程；热路径 `print` 收进 `CFST_SHIM_VERBOSE`；加事件循环延迟看门狗（`[LAG]` 落全线程栈后 `os._exit(3)`）；看护改**功能探针**并带重启节流；并发上限 + DNS 缓存 + `await wait_closed()`。详见 `modules.md`。
+
+**判据教训**：**"端口在监听"不等于"能干活"**。端口级检查对"accept 队列打满"完全失明；能证明链路活着的只有"发一个请求、限时等回包"。
+
+**取证**：`data\shim_restart.state` 记重启预算，`data\resource_sample.csv` 每 30 秒记一次 python/opencode/xray 的内存与句柄，`[LAG]` 段落里带卡死瞬间的完整线程栈。
+
+## 13. 流式回答每隔约 1 分钟被"断开"——其实是 shim 按单方向空闲把长连接掐了
+
+**现象**（2026-12-10）：校园网下 opencode 的长回答总是在约 58~60 秒处中断，`opencode.log` 报 `Failed to drain Session / AI.Error: Connection lost while reading the response: ECONNRESET`；对话越长越明显。
+
+**根因**：`pipe()` 里 `forward()` 每次 `src.read()` 都套了 `PIPE_TIMEOUT=60`，且 `asyncio.wait([t1,t2], FIRST_COMPLETED)` 让**任一方向结束就拆掉两边**。流式响应的真实形态是"客户端只在传请求体时说话，之后整段生成期客户端→上游零字节"，于是 60 秒到点，t1 超时返回 → 正在吐 token 的 t2 被 cancel → 两条 socket 一起 close。
+
+**判据**：本地起一个"回响应头后每 2 秒吐 1 字节、共 90 秒"的端点，经 shim：**旧代码 59.99s 断、只收到 29/45 字节（exit 18）**；同一测试绕过 shim 直连则满 90s。
+
+**修法**：空闲判定改成**整条连接**——每读到一块更新 `last_activity`，`monitor()` 每 15 秒检查，双向合计空闲超过 `CFST_PIPE_IDLE_TIMEOUT`（300s）才回收并记 `[IDLE]`；一方 EOF 用 `write_eof()` 做**半关闭**。实测新代码同一 90 秒流满 90.03s/45 字节 exit 0。
+
+**教训**：**"一个方向安静"不等于"连接死了"**。流式/长轮询/WebSocket 天生是单向长静默；任何按方向计时的心跳或超时，都会系统性地砍掉长回答，而且表现为"对端重置"，最容易误判成网络封锁。
+
+## 14. 程序首次启动莫名卡 8~25 秒 —— 健康闸 fail-open，让每条新连接先等满首字节预算
+
+**现象**（2026-12-11）：校园网下 Obsidian / Foxit / VS Code 等**首次启动卡 10~25 秒**，再开就正常；`data\shim_proxy.log` 当天已有 **163 条** `[FIRSTBYTE] … 隧道 8s 无响应 → 直连重试`。当时 `proxy_mode=proxy`、`quota_active=hk-a`，而 `data\tunnel_health` 从早上起一直是 `0 0 0 paused`（心跳在等 10818 起来，整天没测过 hk-a）。实测首字节：hk-a 9.0s、hk-b 8.3s、us 超时，而**直连 0.32~0.76s**。
+
+**根因**：健康闸 **fail-open**——快照桶不符 / `paused` / 过期都返回"可用"，于是每条新连接先把客户端首包交给隧道、等 8 秒首字节超时才回退直连。程序启动要开多条连接，叠加起来就是 10~25 秒。
+
+**修法**：闸门改 **fail-closed**（快照缺失 / 桶名不符 / `paused` / 超 10 分钟未更新 / 无成功样本 / 成功率低 → 先走直连并记 `[GATE]`，同时节流 60 秒触发后台真实探测）；桶级熔断；首字节预算 8→2 秒；新增 `CFST_TUNNEL_CONNECT_TIMEOUT`（3 秒）；`data\proxy_manual` 手动锁定。实测 `[FIRSTBYTE]` 计数 163→163（0 新增），隔离实例造死桶：3 次超时后熔断，第 4 条 **0.31s** 直连。
+
+**教训**：**"没测过"不等于"可以用"**。健康快照的价值在"有证据"；没有证据时最便宜的动作是走那条已知能用的路。同理，**快照桶不符就不能套用**——它写的是 us，对通往 hk-a 的链路一无所知。
+
+**附带更正**：`.env` 里的 `CFST_*` 对 shim **是生效的**（文件头 `_load_dotenv` 会加载），早前"shim 不读 .env"的判断作废。
+
+**后来的回退**：这条 fail-closed 在"额度主机"上被推翻（见 #15 / #16）——对 `CFST_QUOTA_HOSTS` 命中的目标，证据缺失时仍应优先隧道，因为直连那条腿的额度已经耗尽。非额度主机保持 fail-closed。
+
+## 15. 「免费额度用完」后关窗口没用：老连接不会自己换出口，而 bucket 只在建连那一刻读一次
+
+**现象**（2026-12-13）：热点下 opencode 反复报 `Free usage limit reached`（429，`retryAfterMs`≈12h44m，对应次日 08:26 重置）；关掉窗口新开一个，8s / 5s 后照样 429。但同一会话里紧接着的请求又能成功，把 `data\quota_active` 改成 `hk-a`/`hk-b` 也毫无变化。
+
+**根因（三件叠在一起）**：
+
+1. 本机只有一个常驻 `opencode.exe serve --service`（监听 `127.0.0.1:28894`），所有 TUI 只是它的客户端，**模型请求由那个 serve 发出**，关窗口不产生新连接。
+2. shim 逐连接决定出口，`read_quota()` / `read_mode()` 只在建连那一刻读一次，**已建立的连接永远不会迁移**——切桶的探针是新进程（=新连接）所以"切换成功"，用户窗口的老连接照旧 429。
+3. `proxy_mode=direct` 时 bucket 根本不参与决策，这就是"切了 `quota_active` 不生效"。直连出口在**运营商 CGNAT 的 IPv4**（整池共用）与**设备独享 IPv6** 之间随机跳；最自洽的解释是"额度按出口 IP 计 + 双栈随机出口"。
+
+**修法**：`data\shim_recycle` 回收信号（`Watch-Quota` +1，shim 每 5s 比对，变了就断开全部已建立连接）；`CFST_EGRESS_FAMILY`（auto/ipv4/ipv6）+ 回收时翻转优先族；`CFST_LOG_PEER_HOSTS` 打 `peer=`。
+
+**实测**：注入假额度错误 → `[RECYCLE] 序号 -> 5` → shim 5 秒内 `关闭 10 条已建立连接` + `优先出口族 ipv6 -> ipv4`；再回收一次翻回 ipv6。防抖连打 4 次，第 4 次记"10 分钟内已回收 3 次，跳过"。
+
+**假设已证实（受控 A/B）**：额度**按出口 IP 计**。同一时刻、同一条 `opencode run` 请求形状：`us` 3/3 ok → `hk-a` 3/3 429 → 回 `us` 2/2 ok → `hk-b` 3/3 429。且**修好闸门后重测，`hk-a` 经隧道 3/3 ok**——上一轮那两个 429 是被闸门推去直连造成的假数据。三个桶各自独立计数，校园网**直连出口的额度已耗尽**。
+
+**由此暴露的两个真凶**：
+
+1. **健康闸把"没测过"当成"坏了"，而"退路"直连恰恰是没额度的那条**。三次"切桶无效"全是这个分支，而**同一秒**的 `[GATE] probe` 对同一个桶返回 `TLS ok`。→ 闸门改三态 + 按主机类型分退路。
+2. **`Test-HealthTracking` 守卫把唯一的自救路径关掉**。心跳一因切网抖动停在 `paused`，它就 `[SKIP]` 不切桶，于是"额度错误 → 只回收不切桶 → 继续 429"死循环。→ 降级成 `[WARN]`，归因改看三样硬证据，不可归因的失败不进黑名单。
+3. 附带修掉一个自己造的坑：`Ensure-HkTunnel` 原来每次切 HK 桶都 `-Restart`，冷启动 3 秒后的探针撞上 `[FIRSTBYTE]` 超时 → 把好桶判成"仍然耗尽"。现在**端口在监听就不重启**。
+
+**别把 `ipv4` 当"更安全"**：热点直连下它恰恰钉在共享 CGNAT 上，而设备独享的 IPv6 反而干净。
+
+**教训**：**"进程重启 / 窗口重开"不等于"连接重建"**。判断某次改动是否生效，要看"实际在用的那条连接"（本端端口 / `peer=`），不是看进程新不新。另外，**任何"逐连接读配置"的组件都缺一个"主动作废已建立连接"的动作**——配置改了、老连接不动，就是"改了没效果"。
+
+## 16. 明明还有额度却报 429 —— 首字节超时把额度主机静默改道到"额度已耗尽"的直连出口
+
+**现象**（2026-12-14）：额度是有的（08:26:58 起直连刚恢复、hk-a/hk-b 经各自隧道也都通），opencode 仍在 **08:19:48** 和 **08:22:32** 报 `Free usage limit reached`。两条的 `retryAfterMs` 分别指向 ~09:24 / ~09:23，而 12-13 那批全部指向 12-14 08:26 —— 两组窗口不同 ⇒ 两次 429 来自**不同的出口 IP**，不是"额度真的用完了"。
+
+**根因**：闸二 `[FIRSTBYTE] opencode.ai:443 隧道 5s 无响应 → 直连重试` **无条件**把请求改道直连。而免费额度按**出口 IP** 计（`[GATE] probe` 同一秒对同一个桶返回 TLS ok，说明隧道是好的），校园网直连出口那一刻额度已耗尽 ⇒ 本来有额度的请求拿到 429 ⇒ `Watch-Quota` 以为"这个桶耗尽了"再换一轮桶，白烧一次。
+
+**证据**：当天 2/2 条 429 都出现在该日志之后 2~3 秒（08:19:45→08:19:48、08:22:30→08:22:32）；近 25 条可归因 429 里 **9 条出自 `[FIRSTBYTE]`**、16 条出自 `[gate->direct]`/`[break->direct]`。PDF 时段 21 条 CONNECT 里 3 次 FIRSTBYTE（14%），另一个会话时段 17 条 0 次 —— 与会话目录/模型/订阅无关。
+
+**修法（S1+S2+S0）**：
+
+1. **闸二按主机分路**——额度主机首字节超时先在**同一个桶**重开一条隧道连接、重放首包（`[FIRSTBYTE-RETRY]`，默认 1 次 × 3s；换连接 = 换 mux 会话/节点，成功率远高于直连，且 5s+3s+3s≈11s 仍压在客户端等待预算内）；全部失败才 `[FIRSTBYTE-DIRECT]` 兜底直连。普通主机维持"立刻直连重试"。
+2. **熔断计数只算"重试全失败"**，且 `CFST_BREAK_QUOTA_TRIAL_GAP`（30s）内额度主机在冷却期仍放 1 条**真实**隧道试验（`[BREAK-TRIAL]`，失败不改冷却）——避免遥测域名的偶发超时把桶打成熔断，也避免已恢复的桶被 300 秒硬冷却关在门外。
+3. **可观测性**：`_active_pairs` 从 `set[tuple]` 改成 `dict{client_writer: upstream_writer}`（首字节闸换 socket 后 `[RECYCLE]` 关的必须是活连接）；直连日志补 `local=<本机源地址>`。
+
+**教训**：**"隧道慢了一拍"不等于"该走直连"**。两条路的额度状态不同时，回退目标必须是"有额度的那条"；同理，**熔断的判据要排除非额度主机的偶发噪声**，否则一个遥测域名就能把整个桶打成"不可用"，反而把额度主机推向必然 429 的出口。
+

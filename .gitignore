@@ -5,6 +5,10 @@
 data/
 temp/
 
+# 归档的备份与历史报告（含 .env.bak-* 之类带凭据的快照，绝不入库）
+archive/
+*.bak-*
+
 # 第三方二进制，从 https://github.com/XIU2/CloudflareSpeedTest/releases 下载后放根目录
 cfst.exe
 

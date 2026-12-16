@@ -14,7 +14,7 @@ Design decisions:
 - Two gates protect against a tunnel that is *up* but not *working*
   (the normal campus failure mode, measured 2026-11-12):
     1. health gate — read data/tunnel_health written by Keep-Mux-Alive.ps1.
-       Three verdicts (revised 2026-12-13, see AGENTS.md bug #15):
+       Three verdicts (revised 2026-12-13, see docs/bugs.md #15):
          good    measured OK, or a recent real probe succeeded  -> use the tunnel
          bad     measured below CFST_TUNNEL_HEALTH_MIN_RATE     -> start direct
          unknown missing / paused / stale / other-bucket        -> depends on target
@@ -162,7 +162,7 @@ PIPE_TIMEOUT = 60
 # before it is reaped. Must be much larger than PIPE_TIMEOUT: a streaming
 # response writes nothing client→upstream for minutes while the upstream keeps
 # sending, and treating that as "idle" is what cut long answers at ~60 s
-# (fixed 2026-12-10, see AGENTS.md bug #13).
+# (fixed 2026-12-10, see docs/bugs.md #13).
 PIPE_IDLE_TIMEOUT = _env_int('CFST_PIPE_IDLE_TIMEOUT', 300)
 DOWNSTREAM_TIMEOUT = 15  # seconds to establish the downstream socket, per path
 
@@ -190,7 +190,7 @@ TUNNEL_CONNECT_TIMEOUT = _env_float('CFST_TUNNEL_CONNECT_TIMEOUT', 3.0)
 # clears the counter. Three consecutive timeouts take that bucket out of service
 # for CFST_TUNNEL_BREAK_SECONDS, then one half-open trial decides whether it
 # recovers. Per-bucket on purpose: campus direct still blackholes some Cloudflare
-# hosts (AGENTS.md bug #9), so a global "tunnel off" would hurt more than help.
+# hosts (docs/bugs.md #9), so a global "tunnel off" would hurt more than help.
 BUCKET_FAIL_THRESHOLD = _env_int('CFST_TUNNEL_BREAK_AFTER', 3)
 BUCKET_BREAK_SECONDS  = _env_int('CFST_TUNNEL_BREAK_SECONDS', 300)
 BUCKET_BREAK_LOG_GAP  = 60          # seconds between repeated "[BREAK] ... 熔断中" lines

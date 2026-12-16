@@ -107,7 +107,7 @@ if (-not $hasLock) {
 
 $child = Join-Path $PSScriptRoot 'Set-OpencodeProxy.ps1'
 $lastNet = $null
-# 网络身份去抖（2026-12-13）：见 AGENTS.md bug #15。新名字要连续读到这么多次才动手
+# 网络身份去抖（2026-12-13）：见 docs/bugs.md #15。新名字要连续读到这么多次才动手
 $ConfirmSamples = 2
 # 两次真实切换之间的最小间隔（秒）。冷却期内只记 [HOLD]
 $ChangeHoldSec = 120

@@ -21,6 +21,12 @@ CFST/
 ├── cfst.exe            # CloudflareSpeedTest（第三方，需自行下载，不入库）
 ├── .env                # 私密配置（不入库，见下方"配置"）
 ├── .env.example        # 配置模板
+├── AGENTS.md           # agent 入口：项目目标 + 模块索引 + 铁律
+├── README.md           # 本文件
+├── docs/
+│   ├── modules.md      # 各模块职责、参数、实现坑
+│   ├── bugs.md         # 16 条历史 Bug（现象/根因/修法/教训）
+│   └── conventions.md  # 工程约定、校园网 DPI 对抗实测、编码与任务约束
 ├── scripts/
 │   ├── Fetch-IP.ps1    # 拉取 CIDR 原始列表 → data\ip.txt
 │   ├── Ping-IP.ps1     # 黑名单过滤 + TCP Ping 测速，按延迟取 Top N → data\surviving_ips.txt
@@ -35,6 +41,7 @@ CFST/
 │   ├── Set-OpencodeProxy.ps1 # 切换 opencode 直连/隧道（只写 proxy_mode 一行，不改环境变量）
 │   └── Watch-OpencodeProxy.ps1 # 常驻守护：网络一变就重新判断 + 每轮功能探针 shim（在监听≠能干活）
 ├── data/               # 运行产物（不入库）
+├── archive/            # 备份与历史报告（不入库）
 └── temp/               # 临时文件（不入库）
 ```
 
@@ -516,7 +523,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Install-ReloadTask
   - Fetch 步骤（下载 CIDR 文本列表）会走系统代理，属正常现象，不影响测速。
 - `ParseCIDR err invalid CIDR address: <正常IP>`：文件被写入 UTF-8 **BOM**（`EF BB BF`），Go 把它当成了 IP 的一部分。所有 `data\` 下供 cfst.exe / v2rayN 消费的文件必须无 BOM；用 `certutil -encodehex data\ip.txt out.txt` 检查首三字节。
 - 控制台中文乱码：`.ps1` 源文件缺少 BOM，PowerShell 5.1 按 GBK 解码所致，与上一条相反——**源码要带 BOM，数据不要**。
-- 更多工程约定见 [AGENTS.md](AGENTS.md)。
+- 更多工程约定见 [docs/conventions.md](docs/conventions.md)；各模块细节见 [docs/modules.md](docs/modules.md)；历史故障见 [docs/bugs.md](docs/bugs.md)。
 
 ## License
 
