@@ -345,7 +345,8 @@ CONNECT 成功、把客户端首包转给上游后，若 `CFST_TUNNEL_FIRSTBYTE_
 - 隐藏启动后轮询等 10818/10828 监听；日志 `data\tunnel_hk.log`（>1MB 轮转）。
 - **`-Ensure`（2026-12-17 新增，幂等自愈）**：语义是"让运行中的实例与配置一致"——端口没监听 / 进程没了 / **配置内容哈希变了** → 重启并写回标记；否则 `[SKIP]` 零成本退出。判据只写在这一处，心跳（`Invoke-HkEnsure`）和额度守护（`Ensure-HkTunnel`）都调它，不再各自复制一份。
   - **为什么用内容哈希而不是 mtime**：Gen-Sub 每轮都会重写 `xray_hk_config.json`，但边缘 IP 集合未必变化。用 mtime 就会每次刷新都重启一次 xray——2026-12-17 08:16:34 就因此白重启了一次，代价直接体现在 `mux_health.log round=70 newconn=36`。哈希记在 `data\.xray_hk_config.applied`，**只在 `[DONE]` 之后写**（启动失败绝不能把未生效的配置认领成已加载）；没有标记且实例比配置新时走 `[ADOPT]` 认领而非重启；算不出哈希时不重启（判据不明就不动进程）。
-  - 另有一个真实坑：`BitConverter::ToString(...)` 少写类型括号会被 PowerShell 当命令名，抛 `CommandNotFoundException` 又被外层 `catch` 吞成"配置不可用"→ 每次都误重启。哈希函数的异常一定要分别验证，别用一个大 catch。
+  - 开机宽限（2026-12-17）：发现端口没监听时先等 5 秒复查，并**重新取一次进程列表**。因为登录时 `Start-TunnelHK.vbs` 也在拉同一个实例，实测抢出两个 xray（pid 20780/20892），抢不到端口那个报 `[FAIL] 30s 内未就绪`、调用方收到退出码 1。
+  - 一个真实坑：`BitConverter::ToString(...)` 少写类型括号会被 PowerShell 当命令名，抛 `CommandNotFoundException` 又被外层 `catch` 吞成"配置不可用"→ 每次都误重启。哈希函数的异常要分开验证，别用一个大 catch 兜住。
 - **`-Restart` 仍是强制重启**（人工/脚本明确要求时用），`-Check` 只报告，`-Stop` 停实例。
 
 **关键坑**：不要给 `Start-Process` 加 `-RedirectStandardOutput/-Error`——PS 5.1 会以"继承父进程 stdout 管道句柄"的方式启动子进程，长驻的 xray 会把调用方（心跳/Watch-Quota）的管道一直吊住，表现为脚本不返回。实测重启耗时约 5 秒。
@@ -397,6 +398,9 @@ R|member|epoch                                      复探恢复样本（每成�
 
 - **为什么必须分两类**：2026-12-16 的误判根因就是把"隧道断了"记成"该桶没额度"。实测校园网直连腿**能到达网关**（`curl -4 https://opencode.ai/` = 200/2.05s），所以额度文案只证明"那个出口没额度"，与隧道无关（见 `bugs.md` #18）。
 - **写入门槛**：`quota` 只在探针**确实经该桶隧道出去仍报额度错误**（`Get-ShimPathSince` 里该桶有 `[proxy]` 记录）时才记。不可归因的失败**既不记 quota 也不记 route**——隧道口在听、只是没走成隧道，多是 shim 侧瞬时判定，记了等于把好桶锁住。
+- **成员可以不是桶**：`direct-v4` / `direct-v6`（直连腿）也用同一张台账。额度错误分支先做**归因预检**：`Get-ShimPathSince` 窗口内若"经隧道 0 条 / 走直连 N 条"，说明这条 429 来自直连出口（实测校园网直连腿能到网关，`curl -4 https://opencode.ai/` = 200/2.05s），于是把日志里的 `member=direct-vX` 记成 `quota` 台账、**不动隧道桶**，并回收连接让 shim 重读台账（之后 shim 会 `[NO-EGRESS]` 而不是继续伪装成额度错误）。
+- **归因按最终出口分类**（2026-12-17 修，别改回去）：`[FIRSTBYTE-DIRECT]` / `[FIRSTBYTE]…直连重试` 是"隧道改道直连"，要从 `[proxy]` 计数里扣；`[gate->direct]` / `[break->direct]` / `[direct]` 是"本来就没走隧道"，**不能重复扣**；`[NO-EGRESS]` 单独记 `refused`。返回值含 `tunnel / direct / refused / members`。
+- **直连腿的复探只验可达性**：`proxy_mode=proxy` 时 shim 不会把请求交给直连，发模型请求根本测不到那条腿，所以 `curl -4/-6 --noproxy '*'` 通了就撤销记录，额度状态由下一次真实错误重新学习（最多多误伤一次请求）。
 - **反向信号**：读 `data\tunnel_fail`（shim 写；`CFST_TUNNEL_FAIL_WINDOW_SEC=180` 内达 `CFST_TUNNEL_FAIL_TRIGGER=3` 次）→ **先自愈再判定**：`Start-TunnelHK -Ensure` 重载后复测，通了打 `[HEAL]` 不记台账，仍不通才记 `route`（`CFST_ROUTE_RETRY_MIN=30` 分钟）。`us` 不在这里重载 v2rayN（归提权任务 `CFST-Reload-Core`，两边同时重启只会互相打断 mux 会话）。
 - **退避阶梯**：`CFST_QUOTA_LADDER_HOURS`（默认 `8,4,2,1`）→ 走完落到 `CFST_QUOTA_PROBE_FLOOR_MIN`（默认 45 分钟）。形状照着"每天重置一次 + 约 08:00 开始用、20:30 后不用"设计：20:00 判耗尽 → 探测点落在 04:00（在睡，顺延）→ 08:00 → 10:00 → 11:00 → 之后每 45 分钟。
 - **学重置时刻**：日志里没有可用字段（30MB 日志中 `retryAfterMs` / `reset at` 全 0 命中，端点也没有 `x-ratelimit-*` 头），所以每次 quota 复探成功存一个 `R` 样本；攒够 2 个即用中位数小时做锚点，下次直接睡到"锚点前 20 分钟"（最少等 45 分钟）；阶梯走得够久仍未恢复说明锚点过期，自动弃用回阶梯。

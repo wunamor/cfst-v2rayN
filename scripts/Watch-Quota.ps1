@@ -465,11 +465,25 @@ function Get-BucketEgress([string]$Bucket) {
 # 窗口内 opencode.ai 的连接实际走了哪条路（读 shim 日志，不猜）。
 # 用于判断探针结果能不能归因到目标桶：闸门/熔断把连接推去直连时，
 # 429 是直连出口的额度，不能算到目标桶头上。
+# 统计某个桶在 Since 之后的实际去向。**分类看连接的最终出口，不看它尝试过什么**：
+#   [CONNECT] ... [proxy]        隧道尝试
+#   [FIRSTBYTE-DIRECT]           额度主机同桶重试仍失败 → 最终走了直连
+#   [FIRSTBYTE] ... → 直连重试    普通主机立即改道直连
+#   [FIRSTBYTE-RETRY] ...成功     回到隧道
+#   [NO-EGRESS]                  隧道失败且按台账不允许兜底 → 快速失败（既不是隧道也不是直连）
+# 为什么必须这样（2026-12-17 修正）：原先只认 [proxy] 和几个 *->direct 标记，
+# [FIRSTBYTE-DIRECT] 谁都不算，于是"先试隧道、再偷偷改道直连"的那条连接被记成**经隧道**，
+# 它拿到的 429 就归因到了隧道桶 → 把好桶拉黑。这正是 docs\bugs.md #16/#18 的原始成因，
+# 当时修了 shim 却忘了同步这个判据函数。
 function Get-ShimPathSince([datetime]$Since, [string]$Bucket) {
-  $r = @{ tunnel = 0; direct = 0 }
+  $r = @{ tunnel = 0; direct = 0; refused = 0; members = @() }
   try {
     if (-not (Test-Path $shimLogFile)) { return $r }
-    $lines = Get-Content $shimLogFile -Encoding UTF8 -Tail 400 -ErrorAction SilentlyContinue
+    # 窗口内可能有很多连接，400 行在繁忙时段会截断（探针期间就几十行），放宽到 1200
+    $lines = Get-Content $shimLogFile -Encoding UTF8 -Tail 1200 -ErrorAction SilentlyContinue
+    $tunnelTry = 0        # 出现过 [proxy] 尝试的连接数
+    $toDirect = 0         # 其中"最终改道直连"的连接数（要从前一项里扣掉）
+    $directOnly = 0       # 一开始就没走隧道的直连（[gate->direct] / [break->direct] / [direct]）
     foreach ($l in $lines) {
       if ($l -notmatch 'opencode\.ai:443') { continue }
       $m = [regex]::Match($l, '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
@@ -478,9 +492,25 @@ function Get-ShimPathSince([datetime]$Since, [string]$Bucket) {
       catch { continue }
       if ($ts -lt $Since) { continue }
       if ($l -notmatch ('bucket=' + [regex]::Escape($Bucket))) { continue }
-      if ($l -match '\[proxy\]|\[direct->proxy\]') { $r.tunnel += 1 }
-      elseif ($l -match '\[gate->direct\]|\[break->direct\]|\[direct\]|\[fallback->direct\]') { $r.direct += 1 }
+      # 顺序很重要：FIRSTBYTE* 必须先判，因为它们也带 bucket=，但语义是"改道"，不是"新连接"
+      if ($l -match '\[FIRSTBYTE-DIRECT\]' -or $l -match '\[FIRSTBYTE\].*直连重试') {
+        $toDirect += 1
+        $mm = [regex]::Match($l, 'member=(direct-v[46])')
+        if ($mm.Success -and ($r.members -notcontains $mm.Groups[1].Value)) { $r.members += $mm.Groups[1].Value }
+        continue
+      }
+      if ($l -match '\[NO-EGRESS\]') { $r.refused += 1; continue }
+      if ($l -match '\[gate->direct\]|\[break->direct\]|\[direct\]|\[fallback->direct\]') {
+        $directOnly += 1
+        $mm = [regex]::Match($l, 'member=(direct-v[46])')
+        if ($mm.Success -and ($r.members -notcontains $mm.Groups[1].Value)) { $r.members += $mm.Groups[1].Value }
+        continue
+      }
+      if ($l -match '\[proxy\]|\[direct->proxy\]') { $tunnelTry += 1; continue }
     }
+    # 只有"先试隧道后改道"的那部分要扣；本来就直连的（gate/break）从没算过隧道，不能重复扣
+    $r.tunnel = [Math]::Max(0, $tunnelTry - $toDirect)
+    $r.direct = $toDirect + $directOnly
   } catch { }
   return $r
 }
@@ -762,6 +792,27 @@ function Invoke-DueRouteRecheck([string]$Member, $Ledger, [long]$Now) {
 
 # quota 记录复探：花 1 次请求；成功即删记录并存一个"恢复样本"（用于学出重置时刻）。
 function Invoke-DueQuotaRecheck([string]$Member, $Ledger, [long]$Now) {
+  # ---- 直连腿的复探走另一条路 ----
+  # 不能靠"发一条模型请求"复探直连腿：proxy_mode=proxy 时 shim 根本不会把请求交给直连，
+  # 探测本身也就测不到那条出口的额度状态。所以这里只验证**可达性**并撤销记录，
+  # 额度状态交给下一次"来自直连出口的额度错误"重新学习——最多多误伤一次请求，
+  # 换来的是不需要在 .env 里人工写死 direct/us（docs\bugs.md #18）。
+  if ($Member -like 'direct-v*') {
+    $fam = if ($Member -eq 'direct-v6') { '-6' } else { '-4' }
+    $code = ''
+    try {
+      $code = (& curl.exe -sS $fam --noproxy '*' -o NUL -w '%{http_code}' --max-time 10 https://opencode.ai/ 2>&1)
+    } catch { }
+    if ("$code" -match '^[23]') {
+      Clear-LedgerEntry $Ledger $Member $Now | Out-Null
+      Write-Log ("[RECHECK] {0} 直连腿可达（HTTP {1}）→ 撤销 quota 记录；额度状态由下一次真实错误重新学习" -f $Member, $code)
+    } else {
+      Bump-LedgerEntry $Ledger $Member $Now
+      Write-Log ("[RECHECK] {0} 仍不可达（curl={1}）→ 保持屏蔽，阶梯 -> step={2}" -f $Member, $code, [int]$Ledger.entries[$Member].step)
+    }
+    return
+  }
+
   if (-not (Test-TunnelInUse)) {
     Write-Log '[RECHECK] proxy_mode 不是 proxy（隧道没在用）→ 跳过额度复探，不浪费请求'
     return
@@ -913,6 +964,27 @@ try {
       } else {
         $prev = Get-ActiveBucket
         $nowEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+
+        # ---- 归因预检（2026-12-17）----
+        # 这条额度错误到底是谁的？如果最近 120 秒内**没有任何连接真正走过隧道**、只有
+        # "最终改道直连"的记录，那 429 是直连出口的额度应答（实测校园网直连腿能到网关：
+        # curl -4 https://opencode.ai/ = 200/2.05s），与隧道桶无关。此时正确动作是
+        # **把直连腿记进台账**（shim 之后就会 [NO-EGRESS] 而不是继续伪装成额度错误），
+        # 而不是换桶——换桶只会再烧约 30 次握手，且完全治不到病因（docs\bugs.md #17/#18）。
+        $pre = Get-ShimPathSince ((Get-Date).AddSeconds(-120)) $prev
+        if ($pre.tunnel -eq 0 -and $pre.direct -gt 0) {
+          $members = @($pre.members)
+          if (-not $members.Count) { $members = @('direct-v4') }
+          foreach ($mm in $members) {
+            Set-LedgerEntry $ledger $mm 'quota' "窗口内 $($pre.direct) 条额度错误来自直连出口" $nowEpoch | Out-Null
+          }
+          Write-Log ("[ATTR] 额度错误来自直连出口({0})：经隧道 0 条 / 走直连 {1} 条 → 记直连台账，不动隧道桶 {2}" -f ($members -join ','), $pre.direct, $prev)
+          if ($pre.refused -gt 0) {
+            Write-Log ("[ATTR] 另有 {0} 条连接已被 shim 直接拒绝（[NO-EGRESS]），说明保护已在生效" -f $pre.refused)
+          }
+          # 让老连接重读台账：它们当初是按"允许兜底直连"建立的，不切断就会继续撞 429
+          $recycleReason = "直连出口已标记耗尽，断开旧连接让 shim 重新判定"
+        } else {
         $next = Get-NextBucket $prev $failedBuckets $ledger $nowEpoch
 
         # 2026-12-13：这里原来直接 [SKIP]（心跳暂停时不切桶），结果把唯一的自救路径
@@ -1018,6 +1090,7 @@ try {
             }
           }
         }
+        }   # ← 结束"归因预检通过（确实有可能是隧道桶的锅）才走上面这段轮换"
       }
 
       if ($recycleReason) { Invoke-ShimRecycle $recycleReason | Out-Null }

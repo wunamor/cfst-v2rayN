@@ -167,6 +167,19 @@ if ($Ensure) {
   $needRestart = $false
   $why = ''
   if (-not (Test-Port $PortA) -or -not (Test-Port $PortB)) {
+    # 开机宽限（2026-12-17）：登录时 Start-TunnelHK.vbs 正在拉同一个实例，此刻"端口没监听"
+    # 很可能只是它还没起完。直接判重启会和它抢，实测起了两个 xray（pid 20780/20892），
+    # 后者撞不到端口报 [FAIL]、调用方收到退出码 1。等 5 秒复查一次再决定。
+    $w = 0
+    while ($w -lt 5 -and (-not (Test-Port $PortA) -or -not (Test-Port $PortB))) {
+      Start-Sleep -Seconds 1
+      $w++
+    }
+    # 宽限期内启动项可能已经把实例拉起来了，$pids 必须重新取一次，
+    # 否则会走"进程不存在"分支再启一个，变成两个 xray 抢端口
+    $pids = Get-HkPids
+  }
+  if (-not (Test-Port $PortA) -or -not (Test-Port $PortB)) {
     $needRestart = $true
     $why = ("端口未监听 A={0} B={1}" -f (Test-Port $PortA), (Test-Port $PortB))
   } elseif (-not $pids -or @($pids).Count -eq 0) {
