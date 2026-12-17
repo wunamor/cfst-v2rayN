@@ -398,6 +398,7 @@ R|member|epoch                                      复探恢复样本（每成�
 
 - **为什么必须分两类**：2026-12-16 的误判根因就是把"隧道断了"记成"该桶没额度"。实测校园网直连腿**能到达网关**（`curl -4 https://opencode.ai/` = 200/2.05s），所以额度文案只证明"那个出口没额度"，与隧道无关（见 `bugs.md` #18）。
 - **写入门槛**：`quota` 只在探针**确实经该桶隧道出去仍报额度错误**（`Get-ShimPathSince` 里该桶有 `[proxy]` 记录）时才记。不可归因的失败**既不记 quota 也不记 route**——隧道口在听、只是没走成隧道，多是 shim 侧瞬时判定，记了等于把好桶锁住。
+- **成功切换也要记旧桶**（`Set-PrevBucketQuotaLedger`，2026-12-17 补）：`$probe.Ok` 时除了清掉目标桶的旧记录，还要把刚报 429 的 `$prev` 记成 `quota`（同样 8h→4h→2h→1h→45m）。此前成功分支只清不记，旧桶在台账里是"健康"的，换桶还会再轮到它（实测 20:07 hk-a 切 hk-b 后 ledger 为空）。门槛：窗口内 `tunnel > 0` 才记；纯直连已被预检拦去记直连腿，`tunnel=0 且 direct=0` 属不可归因、不记。已有记录时保留 `step`（阶梯不退回 0）。
 - **成员可以不是桶**：`direct-v4` / `direct-v6`（直连腿）也用同一张台账。额度错误分支先做**归因预检**：`Get-ShimPathSince` 窗口内若"经隧道 0 条 / 走直连 N 条"，说明这条 429 来自直连出口（实测校园网直连腿能到网关，`curl -4 https://opencode.ai/` = 200/2.05s），于是把日志里的 `member=direct-vX` 记成 `quota` 台账、**不动隧道桶**，并回收连接让 shim 重读台账（之后 shim 会 `[NO-EGRESS]` 而不是继续伪装成额度错误）。
 - **归因按最终出口分类**（2026-12-17 修，别改回去）：`[FIRSTBYTE-DIRECT]` / `[FIRSTBYTE]…直连重试` 是"隧道改道直连"，要从 `[proxy]` 计数里扣；`[gate->direct]` / `[break->direct]` / `[direct]` 是"本来就没走隧道"，**不能重复扣**；`[NO-EGRESS]` 单独记 `refused`。返回值含 `tunnel / direct / refused / members`。
 - **直连腿的复探只验可达性**：`proxy_mode=proxy` 时 shim 不会把请求交给直连，发模型请求根本测不到那条腿，所以 `curl -4/-6 --noproxy '*'` 通了就撤销记录，额度状态由下一次真实错误重新学习（最多多误伤一次请求）。

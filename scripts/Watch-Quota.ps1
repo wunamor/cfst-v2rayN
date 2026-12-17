@@ -341,6 +341,18 @@ function Clear-LedgerEntry($st, [string]$Member, [long]$Now, [switch]$Sample) {
   return $had
 }
 
+# 切换成功后，把"刚被判耗尽的旧桶"写进台账（2026-12-17 补）。
+# 为什么必须写：成功切换的分支原来只清目标桶的旧记录，从不写 $Prev —— 于是刚报 429 的旧桶
+# 在台账里仍是"健康"的：下一次换桶它还会被当成候选（按顺序轮回去），重启后这份知识也丢。
+# 实测 2026-12-17 20:07 hk-a 耗尽切到 hk-b 后 ledger 为空，就是这个缺口。
+# 归因门槛与预检一致：只有窗口内确实存在经该桶隧道的 opencode 连接（tunnel > 0）才可归因；
+# 初始预检已把"纯直连"（tunnel=0 且 direct>0）拦去记直连腿，这里只兜"窗口内完全没有记录"
+# （tunnel=0 且 direct=0）的不可归因情况——宁可不记，也不能把好桶拉黑（docs\bugs.md #16/#17）。
+function Set-PrevBucketQuotaLedger($st, [string]$Member, $Pre, [long]$Now) {
+  if (-not $Pre -or [int]$Pre.tunnel -le 0) { return $null }
+  return (Set-LedgerEntry $st $Member 'quota' ("归因确认：切换前窗口内经该桶隧道 {0} 条仍报额度耗尽" -f [int]$Pre.tunnel) $Now)
+}
+
 # 把 data\shim_recycle 的序号 +1，通知 shim 断开所有已建立连接（客户端会自动重连）。
 # 为什么需要：shim 逐连接决定出口，切桶后老连接不会自己迁移——探针是新进程所以
 # 看起来"切换成功"，而用户窗口的老连接还钉在旧出口上，继续复用同一个 429。
@@ -1062,6 +1074,16 @@ try {
               if ($ledger.entries.ContainsKey($next)) {
                 Clear-LedgerEntry $ledger $next $nowEpoch | Out-Null
                 Write-Log ("[OK] 切到 {0} 成功，同时撤销它在台账里的记录" -f $next)
+              }
+              # 旧桶 $prev 刚报了 429 且切换成功 → 把旧桶记成 quota（2026-12-17 补，见函数注释）
+              $prevEntry = Set-PrevBucketQuotaLedger $ledger $prev $pre $nowEpoch
+              if ($prevEntry) {
+                $prevWaitMin = [int](( [long]$prevEntry.until - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) / 60)
+                Write-Log ("[LEDGER] 旧桶 {0} 记 quota 台账（经隧道 {1} 条/走直连 {2} 条，step={3}，{4}min 后复探）" -f `
+                  $prev, [int]$pre.tunnel, [int]$pre.direct, $prevEntry.step, $prevWaitMin)
+              } else {
+                Write-Log ("[WARN] 旧桶 {0} 的额度错误归因证据不足（经隧道 {1} 条/走直连 {2} 条），不记台账" -f `
+                  $prev, [int]$pre.tunnel, [int]$pre.direct)
               }
               Write-Log ("[OK] 切到 {0} 成功（{1}，出口 {2}）" -f $next, $probe.Reason, (Get-BucketEgress $next))
               $recycleReason = "已切到 $next，断开旧连接让它生效"
