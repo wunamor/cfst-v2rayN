@@ -466,5 +466,107 @@ if ($hkOn -and $ips.Count -ge 1) {
   Write-Host "[OK] 香港额度桶配置：2 条 WS path x $($ips.Count) 个边缘 IP（mux 并发 $muxConcurrency，mixed $hkPortA / $hkPortB，roundRobin，分流 $routeSource）-> $hkOutPath"
 }
 
+# ============================================================================
+# ---- 出口池快照 data\egress_pool.json ----
+# 为什么需要：额度按【源站出口 IP】计，CF 边缘 IP 只是传输细节。此前出口清单散在三处
+# （shim 的 BUCKET_PORTS、Watch-Quota 的 $BucketOrder、心跳的端口表），加一个出口要改三处；
+# 更要命的是"消费者手里的配置有没有跟上换血"没有统一判据，于是发生过 HK xray 用着
+# 5 小时前那批已烧掉的边缘 IP 长达 9 小时（docs\bugs.md #17）。
+# 现在每次刷新产出一份带 generation 的池快照：任何消费方比对 gen 就知道自己拿的是不是旧的。
+# 注意：这里只"生产快照"，不改变订阅产物；任何失败都只打 [WARN]，绝不影响订阅生成。
+# ============================================================================
+try {
+  $poolPath = Join-Path -Path $ProjectRoot -ChildPath 'data\egress_pool.json'
+  $poolGen  = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+
+  # 探测单个成员的出口：走它的隧道口问一次 cloudflare trace，拿 egress IP 与机房码。
+  # 返回 @{ ip=..; colo=..; err=.. }；拿不到不算失败（这是观测数据，不是运行判据）。
+  function Get-PoolEgress([int]$Port) {
+    $res = @{ ip = ''; colo = ''; err = '' }
+    try {
+      $listening = [bool](Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1)
+      if (-not $listening) { $res.err = "port $Port not listening"; return $res }
+      $raw = & curl.exe -sS --max-time 6 --proxy "socks5h://127.0.0.1:$Port" https://challenges.cloudflare.com/cdn-cgi/trace 2>&1
+      $ipLine   = @($raw | Select-String -Pattern '^ip='   | Select-Object -First 1)
+      $coloLine = @($raw | Select-String -Pattern '^colo=' | Select-Object -First 1)
+      if ($ipLine)   { $res.ip   = ([string]$ipLine[0].Line   -replace '^ip=',   '').Trim() }
+      if ($coloLine) { $res.colo = ([string]$coloLine[0].Line -replace '^colo=', '').Trim() }
+      if (-not $res.ip) { $res.err = 'no trace reply' }
+    } catch { $res.err = $_.Exception.GetType().Name }
+    return $res
+  }
+
+  # 成员定义：id / 隧道口 / 谁在跑这个隧道 / 它的配置文件（供漂移检测）/ 优先级。
+  # us 桶由 v2rayN 自身托管（内核重载靠提权任务 CFST-Reload-Core），
+  # hk-a/hk-b 由 data\xray_hk_config.json + 独立 xray 实例托管（靠 Start-TunnelHK -Ensure）。
+  $poolMembers = @()
+  $usPort = 10808
+  if (-not [int]::TryParse($env:CFST_TUNNEL_PORT, [ref]$usPort)) { $usPort = 10808 }
+  if ($usPort -le 0) { $usPort = 10808 }
+  $usEgress = Get-PoolEgress $usPort
+  $poolMembers += [pscustomobject]@{
+    id        = [string]'us'
+    priority  = 10
+    port      = [int]$usPort
+    owner     = [string]'v2rayN'
+    config    = [string]'v2rayN:binConfigs\config.json'
+    edge_count = [int]@($ips).Count
+    egress_ip = [string]$usEgress.ip
+    colo      = [string]$usEgress.colo
+    probe_err = [string]$usEgress.err
+  }
+  if ($hkOn) {
+    # 用 $hkOn 而不是只看 CFST_TUNNEL_HK：缺 HK 域名/path 时上面已把 $hkOn 置 false，
+    # 池里就不该出现一个"配置根本没生成"的成员。
+    foreach ($m in @(
+      @{ id='hk-a'; port=$hkPortA; prio=20 },
+      @{ id='hk-b'; port=$hkPortB; prio=30 }
+    )) {
+      $eg = Get-PoolEgress ([int]$m.port)
+      $poolMembers += [pscustomobject]@{
+        id        = [string]$m.id
+        priority  = [int]$m.prio
+        port      = [int]$m.port
+        owner     = [string]'xray_hk'
+        config    = [string]'data\xray_hk_config.json'
+        edge_count = [int]@($ips).Count
+        egress_ip = [string]$eg.ip
+        colo      = [string]$eg.colo
+        probe_err = [string]$eg.err
+      }
+    }
+  }
+
+  # 直连腿：校园网常常只有一条 IPv4（CGNAT 整池共用，额度按出口 IP 计时它是"共享额度"，
+  # 且它耗尽不代表我们的隧道出口耗尽）。IPv6 腿要"有全局地址 + 有 ::/0 路由"才算存在，
+  # 运行时由消费方自己再判一次——这里只留刷新时刻的快照，避免对着不存在的腿反复超时。
+  $v6Addr  = @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction SilentlyContinue |
+               Where-Object { $_.IPAddress -notlike 'fe80*' -and $_.IPAddress -ne '::1' })
+  $v6Route = @(Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue)
+  $directV6 = ($v6Addr.Count -gt 0 -and $v6Route.Count -gt 0)
+
+  $pool = [pscustomobject]@{
+    schema       = 1
+    generation   = [int]$poolGen
+    generated_at = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    # 说明：PS 5.1 的 ConvertTo-Json 对"单元素数组"会塌成对象，消费方（Python）必须兼容
+    # dict / list 两种形状；正常配置下隧道成员有 3 个，不会触发。
+    note         = 'egress quota is counted by ORIGIN source IP; edge IPs are transport only. Consumers must compare generation before trusting cached state.'
+    members      = $poolMembers
+    direct       = [pscustomobject]@{
+      v4_present = $true
+      v4_shared  = $true
+      v6_present = [bool]$directV6
+      v6_reason  = [string]$(if ($directV6) { '' } else { "global_v6=$($v6Addr.Count) default_route=$($v6Route.Count)" })
+    }
+  }
+  $poolText = ConvertTo-Json -InputObject $pool -Depth 6
+  if ($poolText.Contains('PSPath')) { throw 'pool json polluted by PSNoteProperty' }
+  [System.IO.File]::WriteAllText($poolPath, $poolText, $utf8NoBom)
+  Write-Host "[OK] 出口池快照：$($poolMembers.Count) 个隧道成员 + direct(v6=$directV6)，generation=$poolGen -> $poolPath"
+} catch {
+  Write-Host "[WARN] 出口池快照生成失败（不影响订阅）：$($_.Exception.Message)"
+}
+
 Write-Host "[OK] 订阅生成完成：vmess 优选 $($vmessList.Count) 个 (上限 $TopN) + 手动链接 $($rawList.Count) 个 + 策略组 $($groupList.Count) 个，写入 $OutPath"
 exit 0

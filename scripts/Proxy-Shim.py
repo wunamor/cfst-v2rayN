@@ -32,7 +32,9 @@ Design decisions:
        because their direct exit is the one with no free quota and the old
        "replay direct" produced bogus 429s; other hosts replay direct at once.
        The last-resort direct replay for a quota host is logged separately as
-       [FIRSTBYTE-DIRECT].
+       [FIRSTBYTE-DIRECT], and since 2026-12-17 it is *gated* by the egress ledger
+        below; when it does happen the line also names the leg that carried it
+        (member=direct-v4 / direct-v6), because quota is metered per egress IP.
     3. per-bucket breaker — N consecutive first-byte timeouts take that bucket
        out of service for CFST_TUNNEL_BREAK_SECONDS (300 s), then one
        half-open trial decides whether it recovers. Per bucket on purpose:
@@ -40,6 +42,25 @@ Design decisions:
        cool-down a quota host still gets one real tunnel trial every
        CFST_BREAK_QUOTA_TRIAL_GAP seconds, because direct is a 429 for it and a
        recovered bucket should not stay locked out for the full 5 minutes.
+ - Egress ledger + tunnel-fail signal (added 2026-12-17; kills the false
+   "quota gone" symptom). Measured cause of the 2026-12-16 incident: the tunnel
+   was dead for 9 hours (the standalone HK xray never reloaded the refreshed
+   edge IPs), every connection hit the first-byte gate and fell back to direct,
+   and that direct leg *does* reach the gateway (curl -4 https://opencode.ai =
+   200/2.05 s) but has no free quota left — so a broken path was reported as
+   "quota exhausted", and Watch-Quota then blacklisted the healthy tunnel bucket.
+     * data/egress_ledger : written by Watch-Quota, read here — which egress
+       member is 'quota'-exhausted or 'route'-unreachable, and until when.
+     * data/tunnel_fail   : written here (throttled per bucket), read by
+       Watch-Quota — tunnel-side failures, so a route problem can never be
+       counted as a quota problem.
+     * CFST_QUOTA_DIRECT_FALLBACK decides what a quota host may do after the
+       tunnel fails: 'auto' (default) only if some direct leg is not marked
+       quota-exhausted, otherwise fail fast with [NO-EGRESS]; '0' never;
+       '1' always (the pre-2026-12-17 behaviour, kept as an escape hatch).
+   Direct legs are discovered, not hardcoded: campus usually has no global IPv6
+   route at all (measured 2026-12-17), and data/egress_pool.json carries that
+   snapshot together with the pool generation logged in the startup banner.
 - Direct connections race *every* resolved address in parallel (3 s each)
   instead of letting asyncio walk them in DNS order. Measured 2026-12-05:
   opencode.ai resolves to 104.18.11.66 (blackholed here) first and
@@ -70,6 +91,7 @@ Design decisions:
 import os
 import sys
 import time
+import json
 import queue
 import socket
 import ssl
@@ -97,6 +119,21 @@ QUOTA_FILE    = os.path.join(DATA_DIR, 'quota_active')
 # shim 看到序号变化就断开所有已建立的连接，逼客户端重连——老连接永远不会
 # 自己换出口，只有重连才会重新 read_quota()/read_mode()。
 RECYCLE_FILE  = os.path.join(DATA_DIR, 'shim_recycle')
+# ── 出口台账 / 出口池（2026-12-17 新增）────────────────────────────────
+# 台账由 scripts\Watch-Quota.ps1 写，shim 只读。它回答一个此前无法回答的问题：
+# “那条兜底直连的出口，是不是已经被证明没额度了”。
+# 为什么 shim 必须知道：2026-12-16 实测，隧道断掉 → 首字节超时 → 兜底直连 → 直连出口
+# 恰好是额度已耗尽的那条（校园网共享 CGNAT），于是用户看到“额度没了”，而病因是链路。
+# 更糟的是 Watch-Quota 又把这条 429 记到隧道桶头上，把好桶拉黑（docs\bugs.md #17）。
+# 台账行格式（详见 Watch-Quota.ps1 顶部）：E|member|kind|until|step|marked|reason
+LEDGER_FILE   = os.path.join(DATA_DIR, 'egress_ledger')
+# 出口池快照：Gen-Sub 每轮刷新产出，带 generation。这里只用它的 direct.v6_present，
+# 避免对着一条根本不存在的 IPv6 腿做决策（实测校园网常常只有 v4）。
+POOL_FILE     = os.path.join(DATA_DIR, 'egress_pool.json')
+# shim 的反向通道：把“隧道没回应”写成信号，让 Watch-Quota 能把
+# route（链路不可达）与 quota（额度耗尽）分开记账，而不是只看额度文案。
+# 行格式：'<epoch> <bucket> <host> <kind>'，kind = firstbyte | break | connect
+TUNNEL_FAIL_FILE = os.path.join(DATA_DIR, 'tunnel_fail')
 LOG_FILE      = os.path.join(DATA_DIR, 'shim_proxy.log')
 CRASH_LOG     = os.path.join(DATA_DIR, 'shim_crash.log')
 
@@ -207,6 +244,17 @@ QUOTA_RETRY_TIMEOUT   = _env_float('CFST_QUOTA_RETRY_TIMEOUT', 3.0)
 # 熔断期为额度主机留的试验间隔（秒）：300 秒硬冷却会把已恢复的桶一起关在门外，
 # 实测 hk-b 08:30:37 就恢复了，额度请求却硬等到 08:39:31 才重新走隧道。
 BREAK_QUOTA_TRIAL_GAP = _env_float('CFST_BREAK_QUOTA_TRIAL_GAP', 30.0)
+# ---- 额度主机最后到底允不允许兜底直连（2026-12-17，取代 2026-12-14 的无条件兜底）----
+# CFST_QUOTA_DIRECT_FALLBACK：
+#   auto（默认）→ 台账里所有"直连出口成员"都没被判定 quota 耗尽时才试。已知没额度就不试，
+#                 因为试了必然 429，还会让 Watch-Quota 误以为"是隧道桶没额度"。
+#   0          → 绝不兜底，直接快速失败（502 no usable egress）。症状最诚实。
+#   1          → 总是兜底（2026-12-16 之前的行为，保留为逃生口）。
+QUOTA_DIRECT_FALLBACK = (os.environ.get('CFST_QUOTA_DIRECT_FALLBACK') or 'auto').strip().lower()
+if QUOTA_DIRECT_FALLBACK not in ('auto', '0', '1'):
+    QUOTA_DIRECT_FALLBACK = 'auto'
+# 隧道失效信号的写入节流（每个桶最多这么多秒一条），避免刷屏与热路径 IO。
+TUNNEL_FAIL_LOG_GAP = _env_float('CFST_TUNNEL_FAIL_LOG_GAP', 10.0)
 # ---- 证据缺失时走哪条路（2026-12-13 实测修正）----
 # tunnel_health 只能说明"心跳有没有在测这个桶"。心跳一暂停（切网、切节点、刚换桶），
 # 快照就变成 paused / 桶不符。2026-12-11 把"没测过"直接当成"隧道坏了"去推直连，
@@ -528,6 +576,163 @@ def read_quota() -> str:
 def tunnel_port_for(bucket: str) -> int:
     """Map a bucket name to its local mixed-proxy port (unknown -> default)."""
     return BUCKET_PORTS.get(bucket, BUCKET_PORTS[DEFAULT_BUCKET])
+
+
+# ── 出口台账（Watch-Quota 写，shim 只读；mtime 缓存）───────────────────────
+_last_ledger = {}
+_last_ledger_mtime = 0.0
+
+
+def read_ledger() -> dict:
+    """
+    解析 data/egress_ledger，返回 {member: {'kind': str, 'until': float}}，只保留未过期项。
+
+    行格式 'E|member|kind|until|step|marked|reason'；未知类型与坏行一律跳过。
+    这条路径在每条连接上都会被调用，所以：按 mtime 缓存、任何异常都退化成"没有台账"，
+    绝不让台账读取本身把连接带崩（历史 Bug #12 就是热路径同步 IO 卡死事件循环）。
+    """
+    global _last_ledger, _last_ledger_mtime
+    try:
+        mtime = os.stat(LEDGER_FILE).st_mtime
+    except (FileNotFoundError, OSError):
+        return {}
+    except Exception:
+        return {}
+    if mtime == _last_ledger_mtime:
+        return _last_ledger
+    entries = {}
+    try:
+        with open(LEDGER_FILE, 'r', encoding='utf-8-sig') as f:
+            for line in f:
+                t = line.strip()
+                if not t or not t.startswith('E|'):
+                    continue
+                parts = t.split('|')
+                if len(parts) < 6:
+                    continue
+                member = parts[1].strip().lower()
+                kind = parts[2].strip().lower()
+                try:
+                    until = float(parts[3])
+                except (TypeError, ValueError):
+                    continue
+                if member and kind in ('quota', 'route'):
+                    entries[member] = {'kind': kind, 'until': until}
+    except Exception:
+        return _last_ledger
+    _last_ledger = entries
+    _last_ledger_mtime = mtime
+    return entries
+
+
+def ledger_blocks(member: str, kind: str = '') -> bool:
+    """该出口成员是否仍被台账判定不可用（未过期）。kind 非空时只匹配该类失效。"""
+    e = read_ledger().get(member)
+    if not e:
+        return False
+    if e['until'] <= time.time():
+        return False
+    return (not kind) or (e['kind'] == kind)
+
+
+# ── 直连出口成员（v4 恒定；v6 由池快照 + 实测缓存决定）─────────────────────
+_last_pool_gen = ''
+_v6_state = {'present': None, 'checked_at': 0.0}
+_V6_TTL = 300.0
+_tunnel_fail_last = {}
+
+
+def direct_members() -> list:
+    """
+    返回当前**可能存在**的直连出口成员名列表，如 ['direct-v4'] 或 ['direct-v4','direct-v6']。
+
+    为什么不能硬编两条腿：额度按出口 IP 计，本机若没有全局 IPv6 地址/默认路由，v6 那条
+    根本不存在——把它当候选只会让决策依据变脏。实测（2026-12-17 校园网）：无全局 v6 地址、
+    无 ::/0 路由，直连只有共享 CGNAT 的 v4 一条。
+    数据来源：Gen-Sub 每轮写进 data/egress_pool.json 的 direct.v6_present（缓存 _V6_TTL 秒）。
+    读不到池就按"只有 v4"处理——保守，不会因为一个不存在的成员放开或收紧兜底。
+    """
+    global _last_pool_gen
+    now = time.time()
+    if _v6_state['present'] is None or (now - _v6_state['checked_at']) > _V6_TTL:
+        present = False
+        try:
+            with open(POOL_FILE, 'r', encoding='utf-8-sig') as f:
+                pool = json.load(f)
+            d = pool.get('direct') or {}
+            present = bool(d.get('v6_present'))
+            gen = pool.get('generation')
+            if gen is not None:
+                gen = str(gen)
+                if _last_pool_gen and gen != _last_pool_gen:
+                    write_log(f'[POOL] 出口池 generation 变化 {_last_pool_gen} -> {gen}')
+                _last_pool_gen = gen
+        except FileNotFoundError:
+            present = False
+        except Exception:
+            present = False
+        _v6_state['present'] = present
+        _v6_state['checked_at'] = now
+    names = ['direct-v4']
+    if _v6_state['present']:
+        names.append('direct-v6')
+    return names
+
+
+def direct_family_of(sockname) -> str:
+    """按实际绑定到的源地址判断这次直连用的是哪条腿（'direct-v4' / 'direct-v6'）。"""
+    try:
+        addr = sockname[0] if isinstance(sockname, (tuple, list)) and sockname else ''
+    except Exception:
+        addr = ''
+    return 'direct-v6' if (addr and ':' in str(addr)) else 'direct-v4'
+
+
+def direct_fallback_allowed():
+    """
+    额度主机在隧道失败后是否还允许兜底直连。返回 (允许?, 原因字符串)。
+
+    这是 2026-12-17 的核心修正：以前只要隧道首字节超时就无条件改道直连，而校园网直连出口
+    往往正是额度已耗尽的那条（实测 -4 直连 opencode.ai 能拿到 200/2.05s，说明链路是通的，
+    429 是真·额度应答）——于是"隧道坏了"被显示成"额度没了"，Watch-Quota 还会据此拉黑好桶。
+    """
+    if QUOTA_DIRECT_FALLBACK == '0':
+        return False, 'CFST_QUOTA_DIRECT_FALLBACK=0'
+    if QUOTA_DIRECT_FALLBACK == '1':
+        return True, '总是兜底(逃生口)'
+    names = direct_members()
+    blocked = [m for m in names if ledger_blocks(m, 'quota')]
+    if blocked and len(blocked) == len(names):
+        return False, f'直连出口都在台账里({",".join(blocked)})'
+    if blocked:
+        return True, f'仍有可用直连腿({",".join(m for m in names if m not in blocked)})'
+    return True, f'直连腿未被台账判定耗尽({",".join(names)})'
+
+
+def note_tunnel_fail(bucket: str, host: str, kind: str):
+    """
+    把"这条隧道没干活"写进 data/tunnel_fail，供 Watch-Quota 区分 route 与 quota。
+
+    按桶节流 TUNNEL_FAIL_LOG_GAP 秒一条；写文件走后台日志线程之外的最小同步写
+    （一个 ~40 字节的小文件，且只在失败路径上触发，不在健康热路径上）。
+    """
+    now = time.time()
+    key = bucket or '?'
+    last = _tunnel_fail_last.get(key, 0.0)
+    if now - last < TUNNEL_FAIL_LOG_GAP:
+        return
+    _tunnel_fail_last[key] = now
+    try:
+        line = '%d %s %s %s\n' % (int(now), key, (host or '?').split(':')[0], kind)
+        with open(TUNNEL_FAIL_FILE, 'a', encoding='utf-8') as f:
+            f.write(line)
+        if os.path.getsize(TUNNEL_FAIL_FILE) > 256 * 1024:
+            os.replace(TUNNEL_FAIL_FILE, TUNNEL_FAIL_FILE + '.1')
+    except Exception as exc:
+        write_log(f'[WARN] 写 tunnel_fail 失败：{type(exc).__name__}')
+
+
+_tunnel_fail_last = {}
 
 
 # ── Tunnel health snapshot (written by Keep-Mux-Alive.ps1 every round) ─
@@ -1246,8 +1451,20 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, 
                       f'第 {attempt}/{QUOTA_TUNNEL_RETRIES} 次仍无响应')
 
     if not reply:
-        # 隧道（含额度主机的重试）都没给回应：记一次桶失败，再兜底直连。
+        # 隧道（含额度主机的同桶重试）都没给回应：记一次桶失败，并给 Watch-Quota 留 route 信号。
         note_bucket_result(bucket, False, count_failure=not break_trial)
+        if is_quota_host(host):
+            note_tunnel_fail(bucket, host, 'firstbyte')
+            allow_direct, why_direct = direct_fallback_allowed()
+            if not allow_direct:
+                # 不把额度主机交给一条"已知没额度"的路。那样请求必然以 429 收场：症状被伪装成
+                # 额度问题（用户看到"额度没了"，实际是隧道坏了），并且 Watch-Quota 会把这条 429
+                # 记到隧道桶头上、把好桶拉黑（docs\bugs.md #16/#17 的完整成因链）。
+                # 这里直接断开：客户端看到的是连接中断并自行重试，与真实病因一致。
+                write_log(f'[NO-EGRESS] {host}:{port} bucket={bucket} '
+                          f'隧道无响应且直连不可用（{why_direct}）→ 断开，不伪装成额度错误')
+                _close_all(client_w, up_w)
+                return
         try:
             direct_r, direct_w = await asyncio.wait_for(
                 connect_direct(host, port), timeout=DOWNSTREAM_TIMEOUT
@@ -1261,6 +1478,7 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, 
             # 同时记下 peer/local：额度按出口 IP 计，只有本机源地址能说明这次
             # 落在哪条出口（CGNAT IPv4 / 设备 IPv6），否则 429 无法归因。
             info = ''
+            member = 'direct-v4'
             try:
                 pn = direct_w.get_extra_info('peername')
                 if pn:
@@ -1268,9 +1486,10 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, 
                 sn = direct_w.get_extra_info('sockname')
                 if sn:
                     info += f' local={sn[0]}'
+                    member = direct_family_of(sn)
             except Exception:
                 pass
-            write_log(f'[FIRSTBYTE-DIRECT] {host}:{port} bucket={bucket} '
+            write_log(f'[FIRSTBYTE-DIRECT] {host}:{port} bucket={bucket} member={member} '
                       f'隧道重试 {QUOTA_TUNNEL_RETRIES} 次仍无响应 → 直连兜底{info}')
         else:
             write_log(f'[FIRSTBYTE] {host}:{port} bucket={bucket} '
@@ -1489,6 +1708,17 @@ async def _handle_client(reader, writer):
                     break_trial = True
                     write_log(f'[BREAK-TRIAL] bucket={bucket} 熔断中，额度主机放行 1 条隧道试验')
                 else:
+                    # 熔断期里的额度主机：改道直连前先看台账。如果所有直连腿都已被判定额度
+                    # 耗尽，就把连接直接拒掉（此时还没回 CONNECT 200，可以干净地回 502），
+                    # 而不是让客户拿着一条必然 429 的路当成"没额度"（docs\bugs.md #17）。
+                    if quota_host:
+                        allow_direct, why_direct = direct_fallback_allowed()
+                        note_tunnel_fail(bucket, dest_host, 'break')
+                        if not allow_direct:
+                            write_log(f'[NO-EGRESS] bucket={bucket} 熔断中且直连不可用（{why_direct}）'
+                                      f'→ 502，不伪装成额度错误')
+                            send_error(writer, 502, 'No usable egress')
+                            return
                     use_tunnel = False
                     prefix = 'break->'
                     key = 'open:' + bucket
@@ -1504,6 +1734,9 @@ async def _handle_client(reader, writer):
         except Exception as exc:
             if use_tunnel:
                 abort_bucket_trial(bucket)
+                if is_quota_host(dest_host):
+                    # 隧道口连不上也是"链路"证据，不能让它混进额度判定
+                    note_tunnel_fail(bucket, dest_host, 'connect')
             write_log(f'[ERR] {dest_host}:{dest_port} [{mode}] 连接失败({exc})')
             send_error(writer, 502, 'Connect failed')
             return
@@ -1674,10 +1907,16 @@ async def main_loop():
             f.write(DEFAULT_BUCKET + '\n')
 
     bucket = read_quota()
+    # banner 里带上池/台账/兜底策略：这三项决定了"隧道失败时这条连接会怎么走"，
+    # 排障时必须一眼看到，否则又要靠翻日志反推（docs\bugs.md #17 的排查成本就在这）。
+    direct_names = direct_members()
+    blocked = [m for m in direct_names if ledger_blocks(m, 'quota')]
     banner = (f'Shim started on http://127.0.0.1:{SHIM_PORT} '
               f'(tunnel :{tunnel_port_for(bucket)} bucket={bucket}, '
               f'mode={read_mode()}, egress={EGRESS_FAMILY}/{af_name(_egress_af)}, '
-              f'pid={os.getpid()})')
+              f'pool_gen={_last_pool_gen or "-"}, ledger={len(read_ledger())}, '
+              f'direct={",".join(direct_names)} blocked={",".join(blocked) or "-"}, '
+              f'quota_fallback={QUOTA_DIRECT_FALLBACK}, pid={os.getpid()})')
     write_log(banner)
     print(banner, flush=True)
     

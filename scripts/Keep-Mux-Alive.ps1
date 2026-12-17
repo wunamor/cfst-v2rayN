@@ -126,6 +126,25 @@ $logFile = Join-Path $ProjectRoot 'data\mux_health.log'
 # 隧道健康快照：scripts\Proxy-Shim.py 逐连接读它，决定这次连接值不值得走隧道
 $healthFile = Join-Path $ProjectRoot 'data\tunnel_health'
 $codeFile = Join-Path ([System.IO.Path]::GetTempPath()) ('cfst_keepalive_codes_' + $PID + '.txt')
+
+# 清理历史遗留：每轮把 curl 的状态码写进一个临时文件，进程被杀时不会自己删。
+# 实测 %TEMP% 里攒了 11 个（每次重启留一个）。启动时按"PID 还在不在"回收别人的残渣，
+# 自己的那份在每轮读完之后删（见循环里 $codes 那一段）。
+try {
+  $stale = @(Get-ChildItem ([System.IO.Path]::GetTempPath()) -Filter 'cfst_keepalive_codes_*.txt' -ErrorAction SilentlyContinue)
+  $removed = 0
+  foreach ($s in $stale) {
+    if ($s.Name -match '(\d+)\.txt$') {
+      $otherPid = [int]$matches[1]
+      if ($otherPid -eq $PID) { continue }
+      if (-not (Get-Process -Id $otherPid -ErrorAction SilentlyContinue)) {
+        Remove-Item $s.FullName -Force -ErrorAction SilentlyContinue
+        $removed++
+      }
+    }
+  }
+  if ($removed -gt 0) { Write-Host "[OK] 回收了 $removed 个历史遗留的 keepalive 临时文件" }
+} catch { }
 $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 
 function Write-Health([string]$Message) {
@@ -339,67 +358,67 @@ function Get-HkPids {
     ForEach-Object { [int]$_.ProcessId })
 }
 
-# 香港桶的漂移 = 配置文件比 xray 进程新（Gen-Sub 换血了但实例还在跑旧 IP），或进程没了。
-# 对照 us 桶的 guiConfigs/binConfigs 比较：原理一样——判据来自"内核实际在跑的东西"。
-function Test-HkDrift {
-  if (-not (Test-Path $hkConfigPath)) { return $false }
-  $pids = Get-HkPids
-  if ($pids.Count -eq 0) { return $true }
-  $cfgTime = (Get-Item $hkConfigPath).LastWriteTime
-  $starts = @($pids | ForEach-Object {
-      try { (Get-Process -Id $_ -ErrorAction Stop).StartTime } catch { [datetime]::MaxValue }
-    })
-  $oldest = ($starts | Measure-Object -Minimum).Minimum
-  return ($cfgTime -gt $oldest)
+# 漂移判据已下沉到 Start-TunnelHK.ps1 的 -Ensure（见下方 Invoke-HkEnsure）。
+# 这里不再自己复制一份"配置 mtime vs 进程启动时间"的判断：两处判据迟早给出两个答案，
+# 而 2026-12-16 的故障正是"只有心跳知道该重载，心跳一死就没人负责"（docs\bugs.md #17）。
+
+# 问一次 Start-TunnelHK -Ensure。**漂移判据只写在那一处**（配置 mtime vs 实例启动时间），
+# 心跳不再自己复制一份 —— 两处判据迟早会给出不同答案，而这次故障就是"只有心跳知道该重载"。
+# 返回 $true = 实例确实被重载过。判断方式是比较 xray 最早启动时间的前后值，
+# **不去捕获子进程 stdout**：Start-Process 的重定向会让 PS 5.1 以继承句柄方式创建子进程，
+# 长驻的 xray 会把这个句柄一直吊住（详见 Start-TunnelHK.ps1 里那段注释）。
+function Get-HkOldestStart {
+  $ids = @(Get-HkPids)
+  if ($ids.Count -eq 0) { return $null }
+  $starts = @($ids | ForEach-Object { try { (Get-Process -Id $_ -ErrorAction Stop).StartTime } catch { } } |
+              Where-Object { $_ })
+  if ($starts.Count -eq 0) { return $null }
+  return ($starts | Measure-Object -Minimum).Minimum
 }
 
-# 重启香港隧道（-Restart 会先杀旧实例）。Start-TunnelHK.ps1 自带配置自检与端口校验。
-function Restart-HkTunnel {
+function Invoke-HkEnsure {
   $script = Join-Path $PSScriptRoot 'Start-TunnelHK.ps1'
-  if (-not (Test-Path $script)) { Write-Health '[WARN] 找不到 Start-TunnelHK.ps1，无法重启香港隧道'; return $false }
+  if (-not (Test-Path $script)) { Write-Health '[WARN] 找不到 Start-TunnelHK.ps1，无法维护香港隧道'; return $false }
+  $before = Get-HkOldestStart
   try {
-    # 不能用 -Wait：Start-TunnelHK.ps1 起完常驻的 xray 就退出，而 -Wait 等的是整棵进程树，
-    # 会把心跳永久吊在 xray 上（2026-12-13 实测 10:50 卡到 16:16，期间零日志写入、
-    # tunnel_health 不再刷新，shim 因此判不出隧道好坏）。
-    # 这里只等包装脚本本身，并留 45 秒上限（脚本内部配置自检 + 等端口最多约 30 秒）。
+    # 不能用 -Wait：-Ensure 起完常驻 xray 就退出，而 -Wait 等的是整棵进程树，
+    # 会把心跳永久吊在 xray 上（2026-12-13 实测卡了 5 个多小时、期间零日志写入）。
     $proc = Start-Process -FilePath 'powershell.exe' `
-      -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '" -Restart') `
+      -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $script + '" -Ensure') `
       -WindowStyle Hidden -PassThru
-    if (-not $proc.WaitForExit(45000)) {
-      Write-Health ("[WARN] 重启香港隧道超时 45s（pid={0} 仍在运行），交给外层等端口" -f $proc.Id)
+    if (-not $proc.WaitForExit(90000)) {
+      Write-Health ("[WARN] 香港隧道 Ensure 超时 90s（pid={0} 仍在运行），交给下一轮再查" -f $proc.Id)
       return $false
     }
     if ($proc.ExitCode -ne 0) {
-      Write-Health ("[WARN] 重启香港隧道失败：Start-TunnelHK.ps1 退出码 {0}" -f $proc.ExitCode)
+      Write-Health ("[WARN] 香港隧道 Ensure 退出码 {0}" -f $proc.ExitCode)
       return $false
     }
-    return $true
   } catch {
-    Write-Health ("[WARN] 重启香港隧道失败：{0}" -f $_.Exception.Message)
+    Write-Health ("[WARN] 香港隧道 Ensure 失败：{0}" -f $_.Exception.Message)
     return $false
   }
+  $after = Get-HkOldestStart
+  return [bool]($after -and ((-not $before) -or ($after -gt $before)))
 }
 
-# 香港桶配置漂移维护：配置文件比 xray 进程新（换血）或进程没了 → 重启实例，并重建指纹表。
-# 抽成函数是因为它必须**同时**在"正常运行"和"心跳暂停"两条路径上执行（2026-12-16）：
+# 香港桶配置漂移维护：交给 Start-TunnelHK -Ensure（幂等，配置一致时零成本），
+# 真重载了才重建指纹表。必须在"正常运行"和"心跳暂停"两条路径上都调用（2026-12-16）：
 # hk-a/hk-b 走本机独立 xray，与 v2rayN 挂哪个节点、当前是否热点无关；原先只在未暂停路径里
-# 调用，于是心跳一暂停（或在热点上），换血的新 IP 就永远进不了隧道，表现为"隧道全超时 →
-# shim 兜底直连 → 看起来像额度用完"。
+# 调用，于是心跳一暂停（或一死），换血的新 IP 就永远进不了隧道，表现为"隧道全超时 →
+# shim 兜底直连 → 看起来像额度用完"（docs\bugs.md #17）。
 # 副作用：可能重启 xray 实例（约 5 秒）、改写 $nodeIps / $tuples / $winNewConn。
 function Update-HkTunnelIfDrifted {
   if ($script:bucket -eq 'us') { return $false }
-  if (-not (Test-HkDrift)) { return $false }
-  Write-Host "[RELOAD] 香港桶配置漂移，重启 xray 实例（bucket=$($script:bucket)）"
-  Write-Health "[RELOAD] 香港桶配置漂移（配置 mtime > 进程启动时间，或进程不存在），重启实例"
-  if (Restart-HkTunnel) {
-    $fresh = Get-NodeIpsForBucket $script:bucket
-    # 必须用 $script: 前缀：PowerShell 里函数内的裸赋值只作用于函数局部作用域，
-    # 直接写 $nodeIps 会让主循环继续用旧的节点集合，判据（newconn/alive）当场失真。
-    $script:nodeIps = $fresh
-    $script:tuples = @{}
-    $script:winNewConn = 0
-    Write-Health "[ROTATE] 香港隧道已重启（节点 $($fresh.Count) 个），指纹表重建（下一轮 newconn = 换血成本）"
-  }
+  if (-not (Invoke-HkEnsure)) { return $false }
+  Write-Host "[RELOAD] 香港隧道已按最新配置重载（bucket=$($script:bucket)）"
+  $fresh = Get-NodeIpsForBucket $script:bucket
+  # 必须用 $script: 前缀：PowerShell 里函数内的裸赋值只作用于函数局部作用域，
+  # 直接写 $nodeIps 会让主循环继续用旧的节点集合，判据（newconn/alive）当场失真。
+  $script:nodeIps = $fresh
+  $script:tuples = @{}
+  $script:winNewConn = 0
+  Write-Health "[ROTATE] 香港隧道已重载（节点 $($fresh.Count) 个），指纹表重建（下一轮 newconn = 换血成本）"
   Start-Sleep -Seconds 2
   return $true
 }
@@ -426,7 +445,7 @@ while ($true) {
     if ($bucket -ne 'us' -and ((Get-Date) - $lastHkStartTry).TotalSeconds -ge 60) {
       $lastHkStartTry = Get-Date
       Write-Health "[WAIT] $bucket 端口 $SocksPort 未监听，尝试拉起香港隧道"
-      Restart-HkTunnel | Out-Null
+      Invoke-HkEnsure | Out-Null
       Start-Sleep -Seconds 2
     }
   }
@@ -552,6 +571,8 @@ while ($true) {
   $sw.Stop()
 
   $codes = @(Get-Content $codeFile -ErrorAction SilentlyContinue | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+  # 读完即删：否则脚本被杀时每轮留下的文件会一直堆在 %TEMP%
+  Remove-Item $codeFile -Force -ErrorAction SilentlyContinue
   $ok = @($codes | Where-Object { $_ -match '^(200|204|206)$' }).Count
   $total = $codes.Count
   if ($total -eq 0) { $total = $Concurrency }

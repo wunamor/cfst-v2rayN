@@ -1,5 +1,6 @@
 ﻿param(
-  [switch]$Restart,        # 即使已在运行也重启（换血后由 Keep-Mux-Alive 调用）
+  [switch]$Restart,        # 即使已在运行也重启（换血后由 -Ensure 或心跳调用）
+  [switch]$Ensure,         # 幂等自愈：配置比运行中的实例新（或实例/端口没了）才重启，否则零成本退出
   [switch]$Check,          # 只报告状态，不动作（诊断用）
   [switch]$Stop,           # 停止香港隧道实例
   [int]$WaitSeconds = 30   # 启动后等待两个 mixed 端口监听的秒数
@@ -99,6 +100,37 @@ function Resolve-XrayAsset([string]$XrayPath) {
 $PortA = Get-IntEnv 'CFST_TUNNEL_PORT_HK_A' 10818
 $PortB = Get-IntEnv 'CFST_TUNNEL_PORT_HK_B' 10828
 $ConfigFile = Join-Path $ProjectRoot 'data\xray_hk_config.json'
+# "实例当前加载的是哪一份配置"的凭据：配置内容的 SHA256。
+# 为什么不能用 mtime 判漂移：Gen-Sub 每 6 小时都会重写 xray_hk_config.json，但**边缘 IP 集合
+# 未必变化**（实测 2026-12-17 08:15 那次重跑，内容除顺序外完全相同）。用 mtime 就会每次刷新
+# 都重启一次 xray，白付约 30 次 TLS 握手；而握手次数正是本项目要压到 0 的量。
+# 所以：内容哈希不同才重启；相同就零成本跳过。
+$AppliedFile = Join-Path $ProjectRoot 'data\.xray_hk_config.applied'
+
+function Get-ConfigHash {
+  try {
+    if (-not (Test-Path $ConfigFile)) { return '' }
+    $alg = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      $bytes = [System.IO.File]::ReadAllBytes($ConfigFile)
+      # 注意 [BitConverter]:: 的类型括号——写成 BitConverter:: 会被 PowerShell 当成命令名，
+      # 抛 CommandNotFoundException，被外层 catch 吞成"配置不可用"，于是每次都误重启。
+      return ([BitConverter]::ToString($alg.ComputeHash($bytes))).Replace('-', '').ToLower()
+    } finally { $alg.Dispose() }
+  } catch { return '' }
+}
+
+function Read-AppliedHash {
+  try {
+    if (Test-Path $AppliedFile) { return ([System.IO.File]::ReadAllText($AppliedFile)).Trim().ToLower() }
+  } catch { }
+  return ''
+}
+
+function Write-AppliedHash([string]$Hash) {
+  if (-not $Hash) { return }
+  try { [System.IO.File]::WriteAllText($AppliedFile, $Hash, (New-Object System.Text.UTF8Encoding $false)) } catch { }
+}
 
 $pids = Get-HkPids
 
@@ -118,6 +150,77 @@ if ($Check) {
   }
   Write-Host ("xray   : {0}" -f (Resolve-XrayPath))
   exit 0
+}
+
+# ---- 幂等自愈 -Ensure（2026-12-17 新增）----
+# 语义：让"运行中的实例"与"配置文件"一致，可重复调用、无变化时零成本退出。
+#   端口没监听 / 进程不在              → 重载
+#   配置 mtime 晚于最早的实例启动时间   → 换过血但实例还是旧 IP → 重载
+#   其余                              → [SKIP]，不动进程
+# 为什么判据下沉到这里而不是留在 Keep-Mux-Alive：hk-a 与 hk-b 共用这一份
+# xray_hk_config.json，"隧道是不是最新的"这个问题心跳、额度守护、人工排障都要问。
+# 原先只有心跳知道怎么判——于是心跳一死（2026-12-16 实测死了 8 小时），换血的新 IP
+# 就永远进不了隧道，表现为"HK 明明有额度却报限额"（docs\bugs.md #17）。
+# 注意：这里**绝不用 -Restart 语义**去动进程。重启会丢掉全部 mux 会话，代价约 30 次
+# TLS 握手，只在真的确认漂移时才付。
+if ($Ensure) {
+  $needRestart = $false
+  $why = ''
+  if (-not (Test-Port $PortA) -or -not (Test-Port $PortB)) {
+    $needRestart = $true
+    $why = ("端口未监听 A={0} B={1}" -f (Test-Port $PortA), (Test-Port $PortB))
+  } elseif (-not $pids -or @($pids).Count -eq 0) {
+    $needRestart = $true
+    $why = '实例进程不存在'
+  } else {
+    $oldest = $null
+    foreach ($p in $pids) {
+      try {
+        $st = (Get-Process -Id $p -ErrorAction Stop).StartTime
+        if (-not $oldest -or $st -lt $oldest) { $oldest = $st }
+      } catch { }
+    }
+    if (-not $oldest) {
+      $needRestart = $true
+      $why = '取不到实例启动时间（进程可能正在退出）'
+    } else {
+      $cfg = Get-Item $ConfigFile -ErrorAction SilentlyContinue
+      $curHash = Get-ConfigHash
+      $applied = Read-AppliedHash
+      if (-not $cfg) {
+        $needRestart = $true
+        $why = "配置文件不存在：$ConfigFile"
+      } elseif (-not $curHash) {
+        # 哈希算不出来（读盘失败等）时**不重启**：判据不明就动进程，等于用误判去换安全感，
+        # 而每次误重启的代价是约 30 次 TLS 握手（正是本项目要压到 0 的量）。
+        Write-Host '[SKIP] 算不出配置哈希（读盘失败？），本次不重启'
+        exit 0
+      } elseif ($applied -eq $curHash) {
+        # 内容一致 → 不重启。这一条是 mtime 判据给不了的：Gen-Sub 每轮都会重写文件。
+      } elseif (-not $applied) {
+        # 没有加载标记（这个实例是在本次改造之前起的）：只有"实例确实比配置旧"才重启，
+        # 否则就把当前内容认领为已加载版本，避免为了升级而白烧一轮握手。
+        if ($cfg.LastWriteTime -gt $oldest) {
+          $needRestart = $true
+          $why = ("无加载标记，且配置 {0} 晚于实例启动 {1}" -f $cfg.LastWriteTime.ToString('MM-dd HH:mm:ss'), $oldest.ToString('MM-dd HH:mm:ss'))
+        } else {
+          Write-AppliedHash $curHash
+          Write-Log ("[ADOPT] 实例比配置新，采纳当前内容哈希为已加载版本 sha256={0}" -f $curHash.Substring(0, 8))
+        }
+      } else {
+        $needRestart = $true
+        $why = ("配置内容已变化 applied={0} current={1}（换血后没重载）" -f $applied.Substring(0, 8), $curHash.Substring(0, 8))
+      }
+    }
+  }
+
+  if (-not $needRestart) {
+    Write-Host ("[SKIP] 香港隧道与配置一致（pid={0}，{1}/{2} 监听中），Ensure 不重启" -f ($pids -join ','), $PortA, $PortB)
+    exit 0
+  }
+  Write-Log ("[ENSURE] 需要重载：{0}" -f $why)
+  Write-Host ("[RUN] 检测到漂移，重启香港隧道：{0}" -f $why)
+  $Restart = $true
 }
 
 # ---- 停止 ----
@@ -208,4 +311,7 @@ if (-not $ok) {
 }
 
 Write-Log ("[DONE] 香港隧道就绪：pid={0}，hk-a=127.0.0.1:{1}，hk-b=127.0.0.1:{2}" -f $proc.Id, $PortA, $PortB)
+# 记下"这个实例加载的是哪一份内容"，供下次 -Ensure 比较。写在这里（而不是启动前）是故意的：
+# 启动失败时绝不能把未生效的配置认领成已加载。
+Write-AppliedHash (Get-ConfigHash)
 exit 0

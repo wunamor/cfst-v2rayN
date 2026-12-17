@@ -25,7 +25,7 @@ CFST/
 ├── README.md           # 本文件
 ├── docs/
 │   ├── modules.md      # 各模块职责、参数、实现坑
-│   ├── bugs.md         # 17 条历史 Bug（现象/根因/修法/教训）
+│   ├── bugs.md         # 18 条历史 Bug（现象/根因/修法/教训）
 │   └── conventions.md  # 工程约定、校园网 DPI 对抗实测、编码与任务约束
 ├── scripts/
 │   ├── Fetch-IP.ps1    # 拉取 CIDR 原始列表 → data\ip.txt
@@ -187,11 +187,14 @@ opencode 的免费模型按**源 IP** 计量。一个源 IP 用完后，把出�
 
 杭州节点已备案，跳过不用。
 
-- **切换只写一行文本**：`data\quota_active`（`us` / `hk-a` / `hk-b`）。`Proxy-Shim.py` 每条连接读它决定把 HTTP CONNECT 交给哪个端口，不重启任何进程、不改环境变量。
+- **出口清单只有一个来源**：`data\egress_pool.json`（`Gen-Sub.ps1` 每轮刷新产出，带 `generation`、每个桶的端口/owner/边缘 IP 数/egress IP/机房码）。`Proxy-Shim.py`、`Watch-Quota.ps1`、心跳都读它；读不到或池太旧（`CFST_POOL_STALE_SEC`，默认 2 个刷新周期）才退回 `.env` 推导。
+- **切换只写一行文本**：`data\quota_active`（`us` / `hk-a` / `hk-b`）。`Proxy-Shim.py` 每条连接读它决定把 HTTP CONNECT 交给哪个端口，不重启任何进程、不改环境变量。**只有额度守护会改选出口**——shim 不自行挑桶，否则心跳保温的 mux 会话就和实际出口不一致，会退化成每请求一次新握手。
 - **触发**：`scripts\Watch-Quota.ps1` 每 `CFST_QUOTA_WATCH_INTERVAL` 秒扫一次 opencode 日志尾部增量，匹配 `Free usage limit reached` / `AI.Error.QuotaExceeded`；启动时偏移置到文件末尾，历史错误不会误触发。只在 `data\proxy_mode=proxy` 时动作。
-- **自证与回滚**：切到下一桶后发一条 `opencode run --standalone -m <CFST_QUOTA_MODEL>` 探针；stdout 有模型回复且无额度错误 = 成功；失败自动回滚到上一个桶并冷却 10 分钟（`[ABORT]`）。
+- **自证与回滚**：切到下一桶后发一条 `opencode run --standalone -m <CFST_QUOTA_MODEL>` 探针；stdout 有模型回复且无额度错误 = 成功；失败自动回滚到上一个桶并冷却。**归因是硬要求**：只有"探针确实经该桶隧道出去仍报额度错误"才算该桶耗尽；没走成隧道的失败不拉黑该桶。
+- **失败知识落盘**：`data\egress_ledger` 记录哪个出口被判定 `quota`（额度耗尽）或 `route`（链路不可达），按 `8h → 4h → 2h → 1h → 45min` 退避复探；复探成功即自动删除（额度刷新后无需人工干预），并从恢复样本里学重置时刻。**不再人工写死跳过名单**。
+- **"路断了"不会再说成"没额度"**：`Proxy-Shim.py` 在隧道失败后按 `CFST_QUOTA_DIRECT_FALLBACK`（默认 `auto`）决定是否能兜底直连——台账里所有直连腿都被判定耗尽时不再直连，而是快速失败并打 `[NO-EGRESS]`。链路侧失败同时写 `data\tunnel_fail`，让 `Watch-Quota` 先自愈（重载隧道）再判定，见 `docs\bugs.md` #17/#18。
 - **香港隧道**：`scripts\Start-TunnelHK.ps1` 跑一个独立 xray 实例（`data\xray_hk_config.json`，由 `Gen-Sub.ps1` 生成：2 条 WS path × 30 个 CF 边缘 IP，全部开 mux + roundRobin），与 v2rayN 完全隔离——v2rayN 每 30 分钟重载订阅都碰不到 10818/10828。
-- **心跳跟随当前桶**：`Keep-Mux-Alive.ps1` 每轮读 `quota_active`，只保活当前桶（us 读 `binConfigs\config.json`；香港桶读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-` 前缀）；香港桶的漂移检测 = 配置 mtime > xray 进程启动时间 → 调 `Start-TunnelHK.ps1 -Restart`。切换桶时另一个桶空闲，会一次性多付约 30 次握手，这是设计内成本。
+- **心跳跟随当前桶**：`Keep-Mux-Alive.ps1` 每轮读 `quota_active`，只保活当前桶（us 读 `binConfigs\config.json`；香港桶读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-` 前缀）。漂移维护统一走 `Start-TunnelHK.ps1 -Ensure`：**按配置内容哈希**判断（mtime 不算，因为 Gen-Sub 每轮都重写文件），一致就零成本跳过；实例真被重载过才重建指纹表。切换桶时另一个桶空闲，会一次性多付约 30 次握手，这是设计内成本。
 
 三个启动项（`Start-KeepAlive.vbs` / `Start-TunnelHK.vbs` / `Start-QuotaWatch.vbs`）都已放本机启动目录。
 

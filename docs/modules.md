@@ -67,7 +67,11 @@
 - **HTTP 代理入口**：mux 配置另带一个 HTTP 入口（`CFST_LOCAL_HTTP_PORT`，默认 10809，=0 关闭），因为 opencode 这类 Bun 编译的原生二进制只认 HTTP 代理、SOCKS 直接 `UnsupportedProxyProtocol`。分流规则对 http 入口同样生效。
   - **但实测该端口并未由 v2rayN 真正监听**：v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`（只有 10808 / 10810 两个 mixed）。opencode 的 HTTP 代理入口只能认 10808（mixed 同端口同时说 SOCKS 和 HTTP）。
   - **主入口 10808 必须写 `mixed` 而不是 `socks`**（2026-11-07 定案）：v2rayN 自己生成的 inbound 全是 mixed（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`：`inbound.protocol = nameof(EInboundProtocol.mixed)`，端口 = `LocalPort + (int)protocol`，socks=+0 / socks2=+1 / socks3=+2）。我们这份整包配置覆盖了它的 inbounds，若写 `socks` 就变成"只有 mux 配置不认 HTTP"，opencode 一换到普通节点就废；写 `mixed` 后选 mux 和选普通节点都用 `127.0.0.1:10808`，一个端口通吃。
-- **体积守卫**：单个 outbound > 4000 字符、或整份 > 200000 字符、或含 `PSPath` 即 `[FAIL] exit 1`（防 `ConvertTo-Json` 递归序列化卡死，见 `bugs.md` #5）。
+- **出口池快照 `data\egress_pool.json`（2026-12-17 新增）**：每次刷新产出，带单调递增的 `generation`（取刷新时刻 epoch 秒）。每个成员记 `id / priority / port / owner / config / edge_count / egress_ip / colo`，其中 egress 与机房码由"走那个隧道口问一次 cloudflare trace"白拿（实测 `us=LAX / hk-a=HKG / hk-b=HKG`，零凭据、零额度成本）。另记 `direct.v6_present`（有无全局 IPv6 地址 + `::/0` 路由）——校园网实测常常**没有**，所以直连腿必须发现式注册，不能硬编两条。
+  - 为什么要它：出口清单原先抄在三处（shim 的 `BUCKET_PORTS`、Watch-Quota 的 `$BucketOrder`、心跳的端口表），加一个出口改三处；且"消费者手里的东西是否跟上换血"没有统一判据。现在生产者唯一，比对 `gen` 就能发现过期。
+  - 失败**不影响订阅**：整段包在 try 里，只打 `[WARN]`（订阅才是主产物）。
+  - PS 5.1 注意：`ConvertTo-Json` 对单元素数组会塌成对象，消费方（Python）必须兼容 dict/list 两种形状。
+- **体积守卫**：单个 outbound > 4000 字符、或整份 > 200000 字符、或含 `PSPath` 即 `[FAIL] exit 1`（防 `ConvertTo-Json` 递归序列化卡死，见 `bugs.md` #5）。池快照同样检查含 `PSPath` 即抛错。
 
 ## scripts\Check-Node-Life.ps1
 
@@ -119,7 +123,12 @@
 
 两个"读"守卫都是**读不到就放行**（宁可多跑也不要静默停摆）。
 
-**暂停期间仍维护 HK 隧道（2026-12-16 修复）**：`Update-HkTunnelIfDrifted` 在暂停分支 `continue` **之前**也会调用（每 300s 一次）。因为 hk-a/hk-b 走本机独立 xray，**与 v2rayN 挂哪个节点、是否在热点无关**——原结构下心跳一暂停（或一死），换血的新 IP 就永远进不了 HK 隧道，表现为"隧道全超时 → shim 兜底直连 → 看起来像额度用完"（见 `bugs.md` #17）。该函数改写主循环变量时必须用 `$script:nodeIps` / `$script:tuples` / `$script:winNewConn`：PowerShell 里函数内的裸赋值只作用于函数局部作用域。
+**暂停期间仍维护 HK 隧道（2026-12-16 修复，2026-12-17 简化）**：`Update-HkTunnelIfDrifted` 在暂停分支 `continue` **之前**也会调用（每 300s 一次），它现在只做一件事——调 `Start-TunnelHK.ps1 -Ensure`（幂等，内容一致时零成本），若实例真的被重载了才重建指纹表。因为 hk-a/hk-b 走本机独立 xray，**与 v2rayN 挂哪个节点、是否在热点无关**——原结构下心跳一暂停（或一死），换血的新 IP 就永远进不了 HK 隧道，表现为"隧道全超时 → shim 兜底直连 → 看起来像额度用完"（见 `bugs.md` #17）。
+
+- 是否真的重载了，靠**比较 xray 进程最早启动时间的前后值**判断，不去捕获子进程 stdout：`Start-Process -RedirectStandardOutput` 会让 PS 5.1 以继承句柄方式创建子进程，长驻 xray 会把管道一直吊住（`Start-TunnelHK.ps1` 里有同一条注释）。
+- 漂移判据不再在本脚本里复制一份（原先的 `Test-HkDrift` 已删除）：两处判据迟早给出两个答案。
+- 函数内改写主循环变量一律用 `$script:` 前缀（裸赋值只作用于函数局部作用域，会让 `newconn`/`alive` 判据当场失真）。
+- 启动时回收 `%TEMP%` 里历史遗留的 `cfst_keepalive_codes_*.txt`（按 PID 是否存活判断），每轮读完状态码即删自己的那份。
 
 **静默死亡守卫**：脚本级 `trap` 把异常（含脚本行号与 `ScriptStackTrace`）写进 `data\keepalive_crash.log`（>1MB 轮转）并在 `mux_health.log` 留一行，然后继续跑；连续 20 次才放弃。此前 `$ErrorActionPreference='Stop'` + wscript 隐藏启动 = 死得毫无痕迹。
 
@@ -267,6 +276,20 @@ CONNECT 成功、把客户端首包转给上游后，若 `CFST_TUNNEL_FIRSTBYTE_
 - **额度主机每 `CFST_BREAK_QUOTA_TRIAL_GAP`（30s）仍放 1 条真实隧道试验**（`[BREAK-TRIAL]`，失败不改冷却）——直连对它们等于 429，而硬等 300 秒会把已恢复的桶一起关在门外。
 - 熔断严格**桶级、绝不全局一刀切**——校园网直连部分 Cloudflare 站点会黑洞。
 
+**直连兜底不再是无条件的（2026-12-17）**。`CFST_QUOTA_DIRECT_FALLBACK` 决定额度主机在隧道失败后能做什么：
+
+| 值 | 行为 |
+|---|---|
+| `auto`（默认） | 只有**至少一条直连腿没被台账标 `quota`** 时才兜底；否则直接断开并打 `[NO-EGRESS]` |
+| `0` | 绝不兜底，快速失败 |
+| `1` | 总是兜底（2026-12-16 之前的行为，逃生口） |
+
+- 直连腿**发现式注册**（不硬编）：`direct-v4` 恒定；`direct-v6` 只在池快照 `direct.v6_present` 为真时才算存在。实测校园网常常没有全局 IPv6 地址也没有 `::/0` 路由 → 只有 v4 一条，而它是共享 CGNAT（今天 156 次 `local=` 全是它）。
+- 兜底真发生时，日志带 `member=direct-v4/v6` + `peer=` + `local=`：**额度按出口 IP 计**，没有这三个字段就无法把某次 429 归因到具体出口。
+- 反向信号：隧道侧失败写 `data\tunnel_fail`（`<epoch> <bucket> <host> <kind>`，kind = `firstbyte`/`break`/`connect`，按桶节流 `CFST_TUNNEL_FAIL_LOG_GAP=10s`），供 Watch-Quota 走"先自愈再判定"，绝不把链路问题记成额度问题。
+- 非额度主机的行为**一字未改**：仍然立刻直连重试（那是 #14"程序启动不再卡 8~25 秒"的修复，不能回退）。
+- 启动 banner 现在会打印 `pool_gen / ledger=<条数> / direct=<成员> / blocked=<被台账挡住的> / quota_fallback=<模式>`，切换后一眼可核对状态。
+
 ### 其它关键行为
 
 **额度桶选择**：`proxy` 模式不写死 10808，而是每条连接读 `data\quota_active`（按 mtime 缓存，读不到按 `us`）：
@@ -320,7 +343,10 @@ CONNECT 成功、把客户端首包转给上游后，若 `CFST_TUNNEL_FIRSTBYTE_
 - 读 `.env`（`CFST_TUNNEL_HK=0` 跳过）；xray 路径 `CFST_XRAY_PATH` 优先，否则由 `CFST_V2RAYN_DB` 推 `<root>\bin\xray\xray.exe`，`XRAY_LOCATION_ASSET` 自动推导。
 - 按命令行含 `xray_hk_config.json` 杀旧实例；先 `xray run -test` 预检配置，不过就 `[FAIL]` 不杀。
 - 隐藏启动后轮询等 10818/10828 监听；日志 `data\tunnel_hk.log`（>1MB 轮转）。
-- 参数 `-Restart` / `-Check` / `-Stop`。
+- **`-Ensure`（2026-12-17 新增，幂等自愈）**：语义是"让运行中的实例与配置一致"——端口没监听 / 进程没了 / **配置内容哈希变了** → 重启并写回标记；否则 `[SKIP]` 零成本退出。判据只写在这一处，心跳（`Invoke-HkEnsure`）和额度守护（`Ensure-HkTunnel`）都调它，不再各自复制一份。
+  - **为什么用内容哈希而不是 mtime**：Gen-Sub 每轮都会重写 `xray_hk_config.json`，但边缘 IP 集合未必变化。用 mtime 就会每次刷新都重启一次 xray——2026-12-17 08:16:34 就因此白重启了一次，代价直接体现在 `mux_health.log round=70 newconn=36`。哈希记在 `data\.xray_hk_config.applied`，**只在 `[DONE]` 之后写**（启动失败绝不能把未生效的配置认领成已加载）；没有标记且实例比配置新时走 `[ADOPT]` 认领而非重启；算不出哈希时不重启（判据不明就不动进程）。
+  - 另有一个真实坑：`BitConverter::ToString(...)` 少写类型括号会被 PowerShell 当命令名，抛 `CommandNotFoundException` 又被外层 `catch` 吞成"配置不可用"→ 每次都误重启。哈希函数的异常一定要分别验证，别用一个大 catch。
+- **`-Restart` 仍是强制重启**（人工/脚本明确要求时用），`-Check` 只报告，`-Stop` 停实例。
 
 **关键坑**：不要给 `Start-Process` 加 `-RedirectStandardOutput/-Error`——PS 5.1 会以"继承父进程 stdout 管道句柄"的方式启动子进程，长驻的 xray 会把调用方（心跳/Watch-Quota）的管道一直吊住，表现为脚本不返回。实测重启耗时约 5 秒。
 
@@ -351,13 +377,32 @@ opencode 免费额度耗尽时自动换源 IP。
 
 **不可归因的失败不进 `$failedBuckets`**，只回滚 + 短冷却，避免把好桶永久拉黑。
 
-**轮换的三条约束（2026-12-16 加）**：
+**轮换的四条约束（2026-12-16 加，2026-12-17 补池与台账）**：
 
 | 约束 | 做法 | 原因 |
 |---|---|---|
+| **成员来自池** | 优先读 `data\egress_pool.json`（按 `priority` 取 `id/port/owner`）；池缺失、或 `generation` 比 `CFST_POOL_STALE_SEC`（默认 21600s = 2 个刷新周期）还旧 → 退回 `.env` 推导 | 订阅流水线停了时绝不能拿作废的成员清单当真；但也不能因为池缺失就罢工 |
 | **永不切到自己** | `Get-NextBucket` 遇到 `$cand -eq $Current` 直接跳过 | 实测日志 `[TRIGGER] 额度耗尽：hk-a -> hk-a`：出口没变却照样回收连接 + 做探针，白烧约 30 次握手，还把 `lastSwitchAt` 刷掉 |
-| **跳过名单** | `CFST_QUOTA_SKIP_BUCKETS`（逗号分隔）里的桶不参与候选；`-Status` 与 `[START]` 都会打印名单 | 免费额度按出口 IP 计、通常次日才刷新。已确认耗尽的桶（本机 = `us`）每次都白做一轮"探针 + 回收"，拖慢真正的自救 |
+| **失败知识持久化** | `data\egress_ledger`（见下）取代只存内存的 `$failedBuckets`；`CFST_QUOTA_SKIP_BUCKETS` 降级为临时人工 override（默认留空） | 2026-12-16 守护一重启就忘掉 `us` 已耗尽，又白试一轮 |
 | **无候选就不回收** | `if (-not $next)` 分支不再调 `Invoke-ShimRecycle`，只清失败记录 + 长冷却 | 回收的意义是"让老连接离开旧出口"；出口没变时重连纯属浪费（且会立刻撞下一次 `[FIRSTBYTE]`） |
+
+**防死锁**：候选若只是被台账挡住，第二轮**忽略台账**重试并打 `[WARN] 候选桶都在台账里，忽略台账重试`。台账的 `until` 只是估计值（没有官方重置时刻可读），估错时绝不能让守护静默停摆。
+
+### 出口台账 data\egress_ledger（2026-12-17 新增，本脚本拥有写入权）
+
+```
+E|member|kind|until_epoch|step|marked_at|reason     kind = quota（额度耗尽）| route（链路不可达）
+R|member|epoch                                      复探恢复样本（每成员最多留 5 条）
+```
+
+- **为什么必须分两类**：2026-12-16 的误判根因就是把"隧道断了"记成"该桶没额度"。实测校园网直连腿**能到达网关**（`curl -4 https://opencode.ai/` = 200/2.05s），所以额度文案只证明"那个出口没额度"，与隧道无关（见 `bugs.md` #18）。
+- **写入门槛**：`quota` 只在探针**确实经该桶隧道出去仍报额度错误**（`Get-ShimPathSince` 里该桶有 `[proxy]` 记录）时才记。不可归因的失败**既不记 quota 也不记 route**——隧道口在听、只是没走成隧道，多是 shim 侧瞬时判定，记了等于把好桶锁住。
+- **反向信号**：读 `data\tunnel_fail`（shim 写；`CFST_TUNNEL_FAIL_WINDOW_SEC=180` 内达 `CFST_TUNNEL_FAIL_TRIGGER=3` 次）→ **先自愈再判定**：`Start-TunnelHK -Ensure` 重载后复测，通了打 `[HEAL]` 不记台账，仍不通才记 `route`（`CFST_ROUTE_RETRY_MIN=30` 分钟）。`us` 不在这里重载 v2rayN（归提权任务 `CFST-Reload-Core`，两边同时重启只会互相打断 mux 会话）。
+- **退避阶梯**：`CFST_QUOTA_LADDER_HOURS`（默认 `8,4,2,1`）→ 走完落到 `CFST_QUOTA_PROBE_FLOOR_MIN`（默认 45 分钟）。形状照着"每天重置一次 + 约 08:00 开始用、20:30 后不用"设计：20:00 判耗尽 → 探测点落在 04:00（在睡，顺延）→ 08:00 → 10:00 → 11:00 → 之后每 45 分钟。
+- **学重置时刻**：日志里没有可用字段（30MB 日志中 `retryAfterMs` / `reset at` 全 0 命中，端点也没有 `x-ratelimit-*` 头），所以每次 quota 复探成功存一个 `R` 样本；攒够 2 个即用中位数小时做锚点，下次直接睡到"锚点前 20 分钟"（最少等 45 分钟）；阶梯走得够久仍未恢复说明锚点过期，自动弃用回阶梯。
+- **两类复探两种成本**：`quota` 花 1 次真实模型请求（并临时把 `quota_active` 切到该成员，否则探针根本不走它、测不出额度）；`route` 只查端口 + cloudflare trace，**零额度成本**。每 tick 最多处理一个到期成员，唤醒后不连环探测。
+- 隧道口没监听时**先 `Ensure` 再判死**（`[HEAL]`），避免"一分钟能修好的事被锁 30 分钟"。
+- `-Status` 与 `[START]` 都会打印：池来源与 `generation`、成员端口/owner、阶梯、台账条目与剩余时间、重置锚点、`tunnel_fail` 阈值。
 
 **`CFST_QUOTA_MODEL` 必须是模型 ID，不是显示名**：`opencode/deepseek-v4.1-flash-free`。模型列表页上的名字带日期后缀（如 `DeepSeek V4.1 Flash 1214 Free`），填显示名会让探针永远失败、把**好桶**误判成"仍然耗尽"。改这一项后必须重启额度守护（它只在启动时读一次）。
 

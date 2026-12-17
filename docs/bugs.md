@@ -202,7 +202,6 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding $false
 3. **可观测性**：`_active_pairs` 从 `set[tuple]` 改成 `dict{client_writer: upstream_writer}`（首字节闸换 socket 后 `[RECYCLE]` 关的必须是活连接）；直连日志补 `local=<本机源地址>`。
 
 **教训**：**"隧道慢了一拍"不等于"该走直连"**。两条路的额度状态不同时，回退目标必须是"有额度的那条"；同理，**熔断的判据要排除非额度主机的偶发噪声**，否则一个遥测域名就能把整个桶打成"不可用"，反而把额度主机推向必然 429 的出口。
-
 ## 17. "HK 明明还有额度却报限额" —— 心跳静默死亡后，HK 隧道 9 小时没换血
 
 **现象**（2026-12-16）：opencode 每隔一阵报一次 `Free usage limit reached`，但同一时间手动请求又正常；用户在 HK 源站上实测**额度还在**。本地时间 13:47 / 16:22 / 16:23 / 18:51 / 19:03 ×2 / 19:10 / 19:13 共 7+ 次额度错误。
@@ -251,3 +250,61 @@ us   (10808) : 204 1.6s  | 204 1.2s  | 204 1.2s      ← 但 us 额度已用完
 - **一个进程兼两职就是单点**：心跳既管保活又管 HK 重载，于是它一死，"HK 不换血"这个故障会伪装成完全不相关的"额度问题"。判据链条上每一环都要能独立验证（本次是靠"xray 实际在连的 IP ∩ 新 surviving = 0"定案的，不是看日志）。
 - **额度类故障先问"这条连接到底从哪个 IP 出去"**，再谈额度。`local=` / 出口 IP 比对是唯一可靠归因。
 
+## 18. 链路故障被翻译成"额度用完" —— 兜底直连 + 不落盘的失败知识 + mtime 假阳性
+
+**现象**（2026-12-16 → 12-17 复盘）：HK 源站上实测**还有额度**，但 opencode 一会儿正常、一会儿报 `Free usage limit reached`。面板文案完全是"额度没了"的样子，没有任何网络错误提示。
+
+**这不是显示问题，是三层缺陷叠加**：
+
+1. **兜底直连会把链路故障"翻译"成额度应答。** 实测校园网那条直连腿**能到达网关**：
+
+   ```
+   curl -4 --noproxy '*' https://opencode.ai/      -> 200 / 2.05s
+   curl -4 --noproxy '*' https://api.opencode.ai/  -> 200 / 0.92s
+   ```
+
+   所以 429 是网关**真的**回了一个额度错误——但回话的是直连出口（共享 CGNAT，`local=172.53.46.122`，156 次），不是我们想用的隧道出口。"能拿到额度文案"从此不能当成"隧道桶没额度"的证据。
+
+2. **失败知识只存在内存里。** `$failedBuckets` 是普通 hashtable，守护重启即清零 → 已确认耗尽的 `us` 又被当候选试了一遍。人工写死 `CFST_QUOTA_SKIP_BUCKETS=us` 能治标，但要把"额度刷新"也变成人工负担——不是解法。
+
+3. **额度重置时刻不可得。** 把当前 30MB opencode 日志（跨 2026-09-02 至今）翻遍：95 条额度错误里 `retryAfterMs` / `reset at` / `resetAt` / `nextReset` **全部 0 命中**，唯一 18 次出现的 `20:29` 是无关的日志时间戳。面板那句"They reset at 20:29"是 TUI 渲染，不落盘；`/zen/v1/models`、`api.opencode.ai` 也**没有任何** `x-ratelimit-*` / `retry-after` 响应头。顺带修正一条我自己在排查中得出的假结论：用 `[regex]::Escape()` 配 `-SimpleMatch` 会把空格转成 `\ `，导致所有多词关键词**必然 0 命中**——差点把"确实没有重置时间"误判成"检索没做对"。
+
+**修法**：
+
+| # | 改动 | 要点 |
+|---|---|---|
+| 1 | 出口池落盘 `data\egress_pool.json` | Gen-Sub 每轮产出，带 `generation`；成员含 port/owner/edge_count/egress_ip/colo（egress 由 cloudflare trace 白拿，实测 `us=LAX / hk-a=HKG / hk-b=HKG`）。消费者比对 gen，不再各自抄一份端口表 |
+| 2 | 失败知识持久化 `data\egress_ledger` | `E|member|kind|until|step|marked|reason`，`kind` 严格二分：`quota`（可归因的额度耗尽）/ `route`（链路不可达） |
+| 3 | 退避阶梯 + 学重置时刻 | `8h → 4h → 2h → 1h → 45min 地板`；每次复探成功存一个 `R|member|epoch` 样本，攒够 2 个就用中位数小时做"锚点复探"（跳过阶梯）。**不硬编 0 点或 8 点**——没有官方依据 |
+| 4 | 两类失效分两种成本 | `quota` 复探才花 1 次模型请求；`route` 复探只查端口 + cloudflare trace，**零额度成本** |
+| 5 | `CFST_QUOTA_DIRECT_FALLBACK=auto` | 额度主机只有在"至少一条直连腿没被台账标 quota"时才允许兜底，否则快速失败并打 `[NO-EGRESS]`。直连腿**发现式注册**（实测校园网无全局 v6 地址、无 `::/0` 路由 → 只有 `direct-v4`），不硬编两条 |
+| 6 | `-Ensure` 用**内容哈希**而非 mtime 判漂移 | 见下方实测教训 |
+| 7 | 台账防死锁 | 候选全被台账挡住时第二轮忽略台账；`Get-NextBucket` 仍绝不返回当前桶 |
+
+**顺手抓到的 mtime 假阳性**（同一根因链上的第二个成本）：
+
+```
+08:15:20  Gen-Sub 重写 xray_hk_config.json（边缘 IP 集合没变）
+08:16:34  心跳的 Test-HkDrift（配置 mtime > 进程启动）判定漂移 → 重启 HK xray
+08:40:20  mux_health: round=70 newconn=36      ← 这次重启的账单
+```
+
+`-Ensure` 改为比较"实例实际加载的配置内容哈希"（`data\.xray_hk_config.applied`，只在 `[DONE]` 之后写，启动失败绝不认领）后：内容相同 → `[SKIP]` 零成本；内容变化 → 重载；算不出哈希 → 不重启（判据不明时不动进程）。
+
+**验证**：
+
+- shim 侧 6 个隔离用例全通过（`%TEMP%\opencode\shim-cases\`，每例独立 root/端口，假隧道"接了 CONNECT 就装死"）：
+  `A_quota_blocked`（台账挡住直连 → `[NO-EGRESS]`、客户端被断开、无 `[FIRSTBYTE-DIRECT]`）、
+  `B_escape_hatch`（`=1` 旧行为保留，请求确实到达直连源站）、
+  `C_no_ledger`（无台账仍兜底，不回归）、
+  `D_route_kind`（`route` 不等于 `quota`，不该挡直连）、
+  `E_plain_host`（普通主机保持立刻直连，保住 #14 的"启动不再卡 8 秒"）、
+  `F_never_direct`（`=0` 时即使台账为空也不兜底）。
+- `-Ensure` 三连测：无标记且实例更新 → `[ADOPT]` 不重启；再跑 → `[SKIP]`（pid 不变）；改坏 marker → `[ENSURE] applied=deadbeef current=f15b1b4a` 真重启、端口恢复、`10818 -> 204/0.75s`。
+- 测试脚手架自身的教训：`urllib` 对 `127.0.0.1` **默认不走代理**，第一版测试因此"绕过 shim 直连假源站"，5 个用例全假失败。测代理组件必须手写 `CONNECT`。
+
+**教训**：
+
+- **症状要能反指到出口成员。** 额度按源站出口 IP 计，所以任何额度结论都必须带"这条连接实际从哪个成员出去"的证据（`bucket=` / `member=` / `local=`），否则"路断了"和"没额度"在面板上长得一模一样。
+- **判据要用"内核实际加载的东西"，不要用文件时间戳。** mtime 只能说明"有人写过文件"，不能说明"内容变了"——本项目已经因此白烧过一轮握手。
+- **不要为了跑通而人工写死状态**（`SKIP_BUCKETS=us` 就是这种诱惑）：让代码自己判定、把结论落到可持久化的地方，才是既能自愈又能审计的方案。
