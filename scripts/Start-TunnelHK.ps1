@@ -2,24 +2,27 @@
   [switch]$Restart,        # 即使已在运行也重启（换血后由 -Ensure 或心跳调用）
   [switch]$Ensure,         # 幂等自愈：配置比运行中的实例新（或实例/端口没了）才重启，否则零成本退出
   [switch]$Check,          # 只报告状态，不动作（诊断用）
-  [switch]$Stop,           # 停止香港隧道实例
-  [int]$WaitSeconds = 30   # 启动后等待两个 mixed 端口监听的秒数
+  [switch]$Stop,           # 停止额度桶隧道实例
+  [int]$WaitSeconds = 30   # 启动后等待 mixed 端口监听的秒数
 )
 
 # ============================================================================
-# 香港额度桶隧道：本地起一个独立 xray 实例，跑 data\xray_hk_config.json
+# 额度桶隧道：本地起一个独立 xray 实例，跑 data\xray_hk_config.json
 # ============================================================================
 # 为什么单独一个实例：opencode 免费额度按源 IP 计。美国桶走 v2rayN（10808），
-# 香港那台机器绑了两个 IPv4，各给一条 WS path，本地一个 xray 实例同时开两个
-# mixed 入口（10818=hk-a / 10828=hk-b），两套 outbound 各自均衡到 30 个 CF 边缘
-# IP。与 v2rayN 完全隔离：v2rayN 每 30 分钟重载订阅都碰不到这两个端口。
+# 香港那台机器绑了两个 IPv4，各给一条 WS path（10818=hk-a / 10828=hk-b）；
+# 阿里云机器只有一个出口 IP，走 443 上的 VLESS-WS（10838=aliyun）。本地一个 xray
+# 实例同时开这些 mixed 入口，各套 outbound 互相隔离。与 v2rayN 完全隔离：v2rayN
+# 每 30 分钟重载订阅都碰不到这些端口。
 #
 # 判据/守卫：
-#   * CFST_TUNNEL_HK=0 时不启动（只用美国桶）。
+#   * CFST_TUNNEL_HK=0 且 CFST_TUNNEL_ALIYUN!=1 时不启动（只用美国桶）。
 #   * 配置由 scripts\Gen-Sub.ps1 生成；**必须先有 xray_hk_config.json**，
 #     否则这里不猜、直接 [FAIL]。
+#   * 需要检查哪些端口由配置里的 inbounds 决定（配置缺省时按开关推导），
+#     这样只启用 aliyun 时不会去等香港端口。
 #   * 只在端口真的 Listen 且进程活着时才报 [OK]；端口起了但配置是旧的，
-#     由 Keep-Mux-Alive 的漂移检测（配置 mtime > 进程启动时间）触发 -Restart。
+#     由 Keep-Mux-Alive 的漂移检测（配置内容哈希）触发 -Ensure 重启。
 #   * 日志 data\tunnel_hk.log（>1MB 轮转 .1）。
 # 由根目录 Start-TunnelHK.vbs 静默启动（无窗口），已挂用户启动目录。
 # ============================================================================
@@ -99,7 +102,44 @@ function Resolve-XrayAsset([string]$XrayPath) {
 
 $PortA = Get-IntEnv 'CFST_TUNNEL_PORT_HK_A' 10818
 $PortB = Get-IntEnv 'CFST_TUNNEL_PORT_HK_B' 10828
+$PortAli = Get-IntEnv 'CFST_TUNNEL_PORT_ALIYUN' 10838
 $ConfigFile = Join-Path $ProjectRoot 'data\xray_hk_config.json'
+
+# 必需端口来自配置里实际声明的 inbounds（单一判据），配置不存在时按开关推导。
+function Get-RequiredPorts {
+  $ports = @()
+  if (Test-Path $ConfigFile) {
+    try {
+      $j = Get-Content $ConfigFile -Raw -Encoding UTF8 | ConvertFrom-Json
+      foreach ($ib in @($j.inbounds)) {
+        $p = 0
+        if ([int]::TryParse(('' + $ib.port), [ref]$p) -and $p -gt 0 -and $ports -notcontains $p) { $ports += $p }
+      }
+    } catch { }
+  }
+  if ($ports.Count -eq 0) {
+    if ($env:CFST_TUNNEL_HK -ne '0') {
+      foreach ($p in @($PortA, $PortB)) { if ($ports -notcontains $p) { $ports += $p } }
+    }
+    if ($env:CFST_TUNNEL_ALIYUN -eq '1') {
+      if ($ports -notcontains $PortAli) { $ports += $PortAli }
+    }
+  }
+  return @($ports | Sort-Object)
+}
+
+function Test-AllPortsReady([int[]]$Ports) {
+  if (-not $Ports -or $Ports.Count -eq 0) { return $false }
+  foreach ($p in $Ports) { if (-not (Test-Port $p)) { return $false } }
+  return $true
+}
+
+function Get-PortStateText([int[]]$Ports) {
+  if (-not $Ports -or $Ports.Count -eq 0) { return '(无)' }
+  return (@($Ports | ForEach-Object { "{0}={1}" -f $_, (Test-Port $_) }) -join ' ')
+}
+
+$RequiredPorts = @(Get-RequiredPorts)
 # "实例当前加载的是哪一份配置"的凭据：配置内容的 SHA256。
 # 为什么不能用 mtime 判漂移：Gen-Sub 每 6 小时都会重写 xray_hk_config.json，但**边缘 IP 集合
 # 未必变化**（实测 2026-12-17 08:15 那次重跑，内容除顺序外完全相同）。用 mtime 就会每次刷新
@@ -142,7 +182,7 @@ if ($Check) {
     Write-Host ("         mtime={0}" -f (Get-Item $ConfigFile).LastWriteTime)
   }
   Write-Host ("进程   : {0}" -f ($(if ($pids) { $pids -join ',' } else { '-' })))
-  Write-Host ("端口   : {0}={1}  {2}={3}" -f $PortA, (Test-Port $PortA), $PortB, (Test-Port $PortB))
+  Write-Host ("端口   : {0}" -f (Get-PortStateText $RequiredPorts))
   if ($pids) {
     foreach ($p in $pids) {
       try { Write-Host ("          pid={0} start={1}" -f $p, (Get-Process -Id $p).StartTime) } catch { }
@@ -166,12 +206,12 @@ if ($Check) {
 if ($Ensure) {
   $needRestart = $false
   $why = ''
-  if (-not (Test-Port $PortA) -or -not (Test-Port $PortB)) {
+  if (-not (Test-AllPortsReady $RequiredPorts)) {
     # 开机宽限（2026-12-17）：登录时 Start-TunnelHK.vbs 正在拉同一个实例，此刻"端口没监听"
     # 很可能只是它还没起完。直接判重启会和它抢，实测起了两个 xray（pid 20780/20892），
     # 后者撞不到端口报 [FAIL]、调用方收到退出码 1。等 5 秒复查一次再决定。
     $w = 0
-    while ($w -lt 5 -and (-not (Test-Port $PortA) -or -not (Test-Port $PortB))) {
+    while ($w -lt 5 -and (-not (Test-AllPortsReady $RequiredPorts))) {
       Start-Sleep -Seconds 1
       $w++
     }
@@ -179,9 +219,9 @@ if ($Ensure) {
     # 否则会走"进程不存在"分支再启一个，变成两个 xray 抢端口
     $pids = Get-HkPids
   }
-  if (-not (Test-Port $PortA) -or -not (Test-Port $PortB)) {
+  if (-not (Test-AllPortsReady $RequiredPorts)) {
     $needRestart = $true
-    $why = ("端口未监听 A={0} B={1}" -f (Test-Port $PortA), (Test-Port $PortB))
+    $why = ("端口未监听 {0}" -f (Get-PortStateText $RequiredPorts))
   } elseif (-not $pids -or @($pids).Count -eq 0) {
     $needRestart = $true
     $why = '实例进程不存在'
@@ -228,31 +268,31 @@ if ($Ensure) {
   }
 
   if (-not $needRestart) {
-    Write-Host ("[SKIP] 香港隧道与配置一致（pid={0}，{1}/{2} 监听中），Ensure 不重启" -f ($pids -join ','), $PortA, $PortB)
+    Write-Host ("[SKIP] 额度桶隧道与配置一致（pid={0}，{1} 监听中），Ensure 不重启" -f ($pids -join ','), ($RequiredPorts -join '/'))
     exit 0
   }
   Write-Log ("[ENSURE] 需要重载：{0}" -f $why)
-  Write-Host ("[RUN] 检测到漂移，重启香港隧道：{0}" -f $why)
+  Write-Host ("[RUN] 检测到漂移，重启额度桶隧道：{0}" -f $why)
   $Restart = $true
 }
 
 # ---- 停止 ----
 if ($Stop) {
   foreach ($p in $pids) {
-    try { Stop-Process -Id $p -Force -ErrorAction Stop; Write-Log ("[STOP] 已停止香港隧道 xray pid={0}" -f $p) }
+    try { Stop-Process -Id $p -Force -ErrorAction Stop; Write-Log ("[STOP] 已停止额度桶隧道 xray pid={0}" -f $p) }
     catch { Write-Log ("[WARN] 停止 pid={0} 失败：{1}" -f $p, $_.Exception.Message) }
   }
   exit 0
 }
 
 # ---- 功能开关 ----
-if ($env:CFST_TUNNEL_HK -eq '0') {
-  Write-Host '[OK] CFST_TUNNEL_HK=0，香港额度桶隧道未启用'
+if (($env:CFST_TUNNEL_HK -eq '0') -and ($env:CFST_TUNNEL_ALIYUN -ne '1')) {
+  Write-Host '[OK] CFST_TUNNEL_HK=0 且 CFST_TUNNEL_ALIYUN!=1，额度桶隧道未启用'
   exit 0
 }
 
 if (-not (Test-Path $ConfigFile)) {
-  Write-Log ("[FAIL] 找不到 {0}：先跑 scripts\Gen-Sub.ps1 生成（需要 CFST_HK_HOST / CFST_HK_PATH_A / CFST_HK_PATH_B）" -f $ConfigFile)
+  Write-Log ("[FAIL] 找不到 {0}：先跑 scripts\Gen-Sub.ps1 生成（需要 CFST_HK_* 或 CFST_ALIYUN_* 配置）" -f $ConfigFile)
   exit 1
 }
 
@@ -264,24 +304,24 @@ if (-not $xray) {
 $asset = Resolve-XrayAsset $xray
 if ($asset) { $env:XRAY_LOCATION_ASSET = $asset }
 
-# ---- 已在运行：非 -Restart 且两个端口都在监听 → 什么都不做 ----
-if ($pids -and -not $Restart -and (Test-Port $PortA) -and (Test-Port $PortB)) {
-  Write-Host ("[SKIP] 香港隧道已在运行（pid={0}，{1}/{2} 监听中）" -f ($pids -join ','), $PortA, $PortB)
+# ---- 已在运行：非 -Restart 且所有必需端口都在监听 → 什么都不做 ----
+if ($pids -and -not $Restart -and (Test-AllPortsReady $RequiredPorts)) {
+  Write-Host ("[SKIP] 额度桶隧道已在运行（pid={0}，{1} 监听中）" -f ($pids -join ','), ($RequiredPorts -join '/'))
   exit 0
 }
 
 # ---- 清掉旧实例（含"进程活着但端口没起"的半死状态）----
 foreach ($p in $pids) {
-  try { Stop-Process -Id $p -Force -ErrorAction Stop; Write-Log ("[KILL] 停止旧香港隧道 xray pid={0}" -f $p) }
+  try { Stop-Process -Id $p -Force -ErrorAction Stop; Write-Log ("[KILL] 停止旧额度桶隧道 xray pid={0}" -f $p) }
   catch { Write-Log ("[WARN] 停止 pid={0} 失败：{1}" -f $p, $_.Exception.Message) }
 }
 # 等端口释放，避免新实例撞端口而静默失败
 for ($i = 1; $i -le 10; $i++) {
-  if (-not (Test-Port $PortA) -and -not (Test-Port $PortB)) { break }
+  if (@($RequiredPorts | Where-Object { Test-Port $_ }).Count -eq 0) { break }
   Start-Sleep -Milliseconds 500
 }
-if ((Test-Port $PortA) -or (Test-Port $PortB)) {
-  Write-Log ("[FAIL] 端口 {0}/{1} 仍被占用（不是本脚本起的 xray？），放弃启动" -f $PortA, $PortB)
+if (@($RequiredPorts | Where-Object { Test-Port $_ }).Count -gt 0) {
+  Write-Log ("[FAIL] 端口 {0} 仍被占用（不是本脚本起的 xray？），放弃启动" -f ($RequiredPorts -join '/'))
   exit 1
 }
 
@@ -306,24 +346,24 @@ try {
   Write-Log ("[FAIL] 启动 xray 失败：{0}" -f $_.Exception.Message)
   exit 1
 }
-Write-Log ("[RUN] 启动香港隧道 xray pid={0}（配置 {1}，asset={2}）" -f $proc.Id, $ConfigFile, $(if ($asset) { $asset } else { '-' }))
+Write-Log ("[RUN] 启动额度桶隧道 xray pid={0}（配置 {1}，asset={2}，端口 {3}）" -f $proc.Id, $ConfigFile, $(if ($asset) { $asset } else { '-' }), ($RequiredPorts -join '/'))
 
 $ok = $false
 for ($i = 1; $i -le $WaitSeconds; $i++) {
   if ($proc.HasExited) { break }
-  if ((Test-Port $PortA) -and (Test-Port $PortB)) { $ok = $true; break }
+  if (Test-AllPortsReady $RequiredPorts) { $ok = $true; break }
   Start-Sleep -Seconds 1
 }
 
 if (-not $ok) {
   $tail = ''
   try { $tail = (Get-Content (Join-Path $ProjectRoot 'data\xray_hk.log') -Tail 5 -ErrorAction SilentlyContinue) -join ' | ' } catch { }
-  Write-Log ("[FAIL] {0}s 内未就绪：alive={1} {2}={3} {4}={5}；xray log: {6}" -f `
-      $WaitSeconds, (-not $proc.HasExited), $PortA, (Test-Port $PortA), $PortB, (Test-Port $PortB), $tail.Substring(0, [Math]::Min(400, $tail.Length)))
+  Write-Log ("[FAIL] {0}s 内未就绪：alive={1} {2}；xray log: {3}" -f `
+      $WaitSeconds, (-not $proc.HasExited), (Get-PortStateText $RequiredPorts), $tail.Substring(0, [Math]::Min(400, $tail.Length)))
   exit 1
 }
 
-Write-Log ("[DONE] 香港隧道就绪：pid={0}，hk-a=127.0.0.1:{1}，hk-b=127.0.0.1:{2}" -f $proc.Id, $PortA, $PortB)
+Write-Log ("[DONE] 额度桶隧道就绪：pid={0}，mixed={1}" -f $proc.Id, (($RequiredPorts | ForEach-Object { "127.0.0.1:$_" }) -join ', '))
 # 记下"这个实例加载的是哪一份内容"，供下次 -Ensure 比较。写在这里（而不是启动前）是故意的：
 # 启动失败时绝不能把未生效的配置认领成已加载。
 Write-AppliedHash (Get-ConfigHash)

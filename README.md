@@ -15,7 +15,7 @@ CFST/
 ├── Start-KeepAlive.vbs # 静默启动 mux 心跳保活守护
 ├── Start-ProxyWatch.vbs # 静默启动 opencode 代理自动切换守护
 ├── Start-ShimProxy.vbs # 静默启动本地代理转发器（HTTPS_PROXY 永久指向它）
-├── Start-TunnelHK.vbs  # 静默启动香港额度桶隧道（独立 xray 实例，mixed 10818/10828）
+├── Start-TunnelHK.vbs  # 静默启动额度桶隧道（独立 xray 实例，mixed 10818/10828/10838）
 ├── Start-QuotaWatch.vbs # 静默启动额度守护（opencode 额度耗尽自动切源 IP）
 ├── Reload-Core.vbs     # 由计划任务 CFST-Reload-Core（提权）调用的内核重载入口
 ├── cfst.exe            # CloudflareSpeedTest（第三方，需自行下载，不入库）
@@ -30,12 +30,12 @@ CFST/
 ├── scripts/
 │   ├── Fetch-IP.ps1    # 拉取 CIDR 原始列表 → data\ip.txt
 │   ├── Ping-IP.ps1     # 黑名单过滤 + TCP Ping 测速，按延迟取 Top N → data\surviving_ips.txt
-│   ├── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt；香港双桶 → data\xray_hk_config.json）
+│   ├── Gen-Sub.ps1     # 生成明文 vmess 订阅 → data\v2rayN_sub.txt（另出整包 mux 订阅 → data\v2rayN_mux.txt；香港双桶 + 阿里云桶 → data\xray_hk_config.json）
 │   ├── Check-Node-Life.ps1  # 存活台账（纯 TCP，看不见软封锁）
 │   ├── Keep-Mux-Alive.ps1   # mux 心跳保活：只保活当前额度桶，每个 IP 只握 1 次手
 │   ├── Reload-Core.ps1      # 订阅更新后内核没换 IP 时，重启 v2rayN 让新配置真正生效
 │   ├── Install-ReloadTask.ps1 # 一次性注册提权任务 CFST-Reload-Core（需管理员）
-│   ├── Start-TunnelHK.ps1   # 启动/重启香港额度桶的独立 xray 实例（含配置自检与端口校验）
+│   ├── Start-TunnelHK.ps1   # 启动/重启额度桶的独立 xray 实例（hk-a/hk-b/aliyun，含配置自检与端口校验）
 │   ├── Watch-Quota.ps1      # 额度守护：读 opencode 日志，额度耗尽自动切下一个源 IP 并探针自证
 │   ├── Proxy-Shim.py        # 本地 HTTP 代理：按 data\proxy_mode 逐条决定 直连 / 转隧道；按 data\quota_active 选桶
 │   ├── Set-OpencodeProxy.ps1 # 切换 opencode 直连/隧道（只写 proxy_mode 一行，不改环境变量）
@@ -103,13 +103,19 @@ Copy-Item .env.example .env
 | `CFST_HK_HOST` | 香港额度桶的源站域名（须与源站 nginx `server_name`、sing-box 的 WS 入口一致） | `hk.example.com` |
 | `CFST_HK_PATH_A` / `CFST_HK_PATH_B` | 同一域名下的两条 WS path（等价凭据，随机 16 位十六进制）；各自对应源站一个 IPv4 | `/ws/<随机值>` |
 | `CFST_TUNNEL_PORT_HK_A` / `CFST_TUNNEL_PORT_HK_B` | 本地香港 xray 实例的两个 mixed 入口（hk-a / hk-b） | `10818` / `10828` |
-| `CFST_TUNNEL_HK` | `1` 启用香港额度桶隧道（`Start-TunnelHK.vbs` 拉起），`0` 只用美国桶 | `1` |
+| `CFST_TUNNEL_HK` | `1` 启用香港额度桶隧道（`Start-TunnelHK.vbs` 拉起），`0` 不启用 | `1` |
+| `CFST_ALIYUN_UUID` | 阿里云额度桶的 VLESS UUID（须与源站 sing-box 一致；留空回退 `CFST_VMESS_UUID`） | `<uuid>` |
+| `CFST_ALIYUN_HOST` | 阿里云额度桶的源站域名（须与源站 nginx `server_name` 一致） | `aliyun.example.com` |
+| `CFST_ALIYUN_ADDR` | 阿里云主机公网 IP（本地 xray 直连地址） | `203.0.113.10` |
+| `CFST_ALIYUN_PATH` | 阿里云额度桶的 WS path（等价凭据，随机值） | `/ws/<随机值>` |
+| `CFST_TUNNEL_PORT_ALIYUN` | 本地 xray 的 aliyun mixed 入口 | `10838` |
+| `CFST_TUNNEL_ALIYUN` | `1` 启用阿里云额度桶；`0` 不启用。与 `CFST_TUNNEL_HK` 相互独立 | `0` |
 | `CFST_QUOTA_WATCH` | `1` 启用额度守护（`Start-QuotaWatch.vbs`），`0` 关闭自动切桶（仍可手动写 `data\quota_active`） | `1` |
 | `CFST_QUOTA_WATCH_INTERVAL` | 额度守护轮询 opencode 日志的间隔（秒），只读尾部增量 | `30` |
 | `CFST_QUOTA_PROBE_TIMEOUT` | 切桶后探针超时（秒）：探针 = 一条真实的最小模型请求，失败自动回滚 | `120` |
 | `CFST_QUOTA_MODEL` | 探针使用的免费模型 | `opencode/deepseek-v4.1-flash-free` |
 | `CFST_OPENCODE_EXE` | （可选）opencode 启动器路径；留空自动从 PATH 找 `opencode.cmd` | `D:\...\opencode.cmd` |
-| `CFST_XRAY_PATH` / `CFST_XRAY_ASSET` | （可选）香港隧道用的 `xray.exe` 与 geo 资源目录；留空从 `CFST_V2RAYN_DB` 推导 | `D:\...\bin\xray\xray.exe` |
+| `CFST_XRAY_PATH` / `CFST_XRAY_ASSET` | （可选）额度桶隧道用的 `xray.exe` 与 geo 资源目录；留空从 `CFST_V2RAYN_DB` 推导 | `D:\...\bin\xray\xray.exe` |
 
 ### 安全注意
 
@@ -183,24 +189,25 @@ Register-ScheduledTask -TaskName 'CFST-Update' -Action $act -Trigger $trg -Setti
 
 ### 6. 额度桶切换（opencode 免费额度）
 
-opencode 的免费模型按**源 IP** 计量。一个源 IP 用完后，把出口换成另一个源 IP 可以继续免费用（不伪造客户端标识、不买 OpenCode Go）。本项目把出口分成三个"额度桶"：
+opencode 的免费模型按**源 IP** 计量。一个源 IP 用完后，把出口换成另一个源 IP 可以继续免费用（不伪造客户端标识、不买 OpenCode Go）。本项目把出口分成四个"额度桶"：
 
 | 桶 | 出口 | 本地入口 | 说明 |
 | --- | --- | --- | --- |
 | `us` | 美国源站（经 CF 优选 IP） | `127.0.0.1:10808`（v2rayN mux） | 默认桶，即原来的整条链路 |
 | `hk-a` | 香港机器 IPv4 #1 | `127.0.0.1:10818`（独立 xray） | 同一域名、不同 WS path，源站 `inet4_bind_address` 绑不同源 IP |
 | `hk-b` | 香港机器 IPv4 #2 | `127.0.0.1:10828`（独立 xray） | 同上 |
+| `aliyun` | 阿里云主机公网 IP | `127.0.0.1:10838`（独立 xray） | 443 上 OpenResty 反代到本机 sing-box VLESS-WS，单一出口 IP |
 
 杭州节点已备案，跳过不用。
 
 - **出口清单只有一个来源**：`data\egress_pool.json`（`Gen-Sub.ps1` 每轮刷新产出，带 `generation`、每个桶的端口/owner/边缘 IP 数/egress IP/机房码）。`Proxy-Shim.py`、`Watch-Quota.ps1`、心跳都读它；读不到或池太旧（`CFST_POOL_STALE_SEC`，默认 2 个刷新周期）才退回 `.env` 推导。
-- **切换只写一行文本**：`data\quota_active`（`us` / `hk-a` / `hk-b`）。`Proxy-Shim.py` 每条连接读它决定把 HTTP CONNECT 交给哪个端口，不重启任何进程、不改环境变量。**只有额度守护会改选出口**——shim 不自行挑桶，否则心跳保温的 mux 会话就和实际出口不一致，会退化成每请求一次新握手。
+- **切换只写一行文本**：`data\quota_active`（`us` / `hk-a` / `hk-b` / `aliyun`）。`Proxy-Shim.py` 每条连接读它决定把 HTTP CONNECT 交给哪个端口，不重启任何进程、不改环境变量。**只有额度守护会改选出口**——shim 不自行挑桶，否则心跳保温的 mux 会话就和实际出口不一致，会退化成每请求一次新握手。
 - **触发**：`scripts\Watch-Quota.ps1` 每 `CFST_QUOTA_WATCH_INTERVAL` 秒扫一次 opencode 日志尾部增量，匹配 `Free usage limit reached` / `AI.Error.QuotaExceeded`；启动时偏移置到文件末尾，历史错误不会误触发。只在 `data\proxy_mode=proxy` 时动作。
 - **自证与回滚**：切到下一桶后发一条 `opencode run --standalone -m <CFST_QUOTA_MODEL>` 探针；stdout 有模型回复且无额度错误 = 成功；失败自动回滚到上一个桶并冷却。**归因是硬要求**：只有"探针确实经该桶隧道出去仍报额度错误"才算该桶耗尽；没走成隧道的失败不拉黑该桶。
 - **失败知识落盘**：`data\egress_ledger` 记录哪个出口被判定 `quota`（额度耗尽）或 `route`（链路不可达），按 `8h → 4h → 2h → 1h → 45min` 退避复探；复探成功即自动删除（额度刷新后无需人工干预），并从恢复样本里学重置时刻。**不再人工写死跳过名单**。
 - **"路断了"不会再说成"没额度"**：`Proxy-Shim.py` 在隧道失败后按 `CFST_QUOTA_DIRECT_FALLBACK`（默认 `auto`）决定是否能兜底直连——台账里所有直连腿都被判定耗尽时不再直连，而是快速失败并打 `[NO-EGRESS]`。链路侧失败同时写 `data\tunnel_fail`，让 `Watch-Quota` 先自愈（重载隧道）再判定，见 `docs\bugs.md` #17/#18。
-- **香港隧道**：`scripts\Start-TunnelHK.ps1` 跑一个独立 xray 实例（`data\xray_hk_config.json`，由 `Gen-Sub.ps1` 生成：2 条 WS path × 30 个 CF 边缘 IP，全部开 mux + roundRobin），与 v2rayN 完全隔离——v2rayN 每 30 分钟重载订阅都碰不到 10818/10828。
-- **心跳跟随当前桶**：`Keep-Mux-Alive.ps1` 每轮读 `quota_active`，只保活当前桶（us 读 `binConfigs\config.json`；香港桶读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-` 前缀）。漂移维护统一走 `Start-TunnelHK.ps1 -Ensure`：**按配置内容哈希**判断（mtime 不算，因为 Gen-Sub 每轮都重写文件），一致就零成本跳过；实例真被重载过才重建指纹表。切换桶时另一个桶空闲，会一次性多付约 30 次握手，这是设计内成本。
+- **本地 xray 隧道**：`scripts\Start-TunnelHK.ps1` 跑一个独立 xray 实例（`data\xray_hk_config.json`，由 `Gen-Sub.ps1` 生成：香港 2 条 WS path × 30 个 CF 边缘 IP + 阿里云单出口直连，全部开 mux + roundRobin），与 v2rayN 完全隔离——v2rayN 每 30 分钟重载订阅都碰不到 10818/10828/10838。需要检查哪些端口由配置里的 `inbounds` 决定，支持只启用其中一个桶。
+- **心跳跟随当前桶**：`Keep-Mux-Alive.ps1` 每轮读 `quota_active`，只保活当前桶（us 读 `binConfigs\config.json`；香港桶读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-` 前缀；阿里云桶读 `ALIYUN-` 前缀，且心跳只统计 443 端口的连接）。漂移维护统一走 `Start-TunnelHK.ps1 -Ensure`：**按配置内容哈希**判断（mtime 不算，因为 Gen-Sub 每轮都重写文件），一致就零成本跳过；实例真被重载过才重建指纹表。切换桶时另一个桶空闲，会一次性多付约 30 次握手，这是设计内成本。
 
 三个启动项（`Start-KeepAlive.vbs` / `Start-TunnelHK.vbs` / `Start-QuotaWatch.vbs`）都已放本机启动目录。
 
@@ -279,6 +286,15 @@ opencode 的免费额度按源 IP 计，所以香港机器上**绑两个 IPv4**�
    - 1Panel 重写站点列表时会把这些条目冲掉，所以用 `ensure-waf-site.py` + `cfst-hk-waf.timer`（每 60 秒、仅变更时 reload）自愈
 4. **验证**：源站直连（`--resolve ...:443:<源站IP>`，绕开 CF）普通 GET 真实 path 应返回 `400`（sing-box 对非 WS 请求的正常应答），WS upgrade 返回 `101`；经 CF 访问同样 101。
 5. 本地 `.env` 填 `CFST_HK_HOST` / `CFST_HK_PATH_A` / `CFST_HK_PATH_B`，重跑 `Gen-Sub.ps1` 生成 `data\xray_hk_config.json`，再 `Start-TunnelHK.vbs` 启动。
+
+### 配置四：阿里云额度桶（单出口、独立 443 vhost）
+
+阿里云主机只有一个公网出口，作为 `aliyun` 桶接入，与香港双桶互不影响：
+
+1. **sing-box 侧**：一条 VLESS-WS 入站（仅监听 `127.0.0.1:10111`），出站 `direct`；UUID / path 与 `.env` 的 `CFST_ALIYUN_UUID` / `CFST_ALIYUN_PATH` 一致，用 systemd 常驻。
+2. **OpenResty 侧**：新增 vhost（`server_name aliyun.example.com`），只对随机 WS path 做精确匹配并反代到 `http://127.0.0.1:10111`（带 `proxy_http_version 1.1` + `Upgrade`/`Connection "upgrade"` 头），其余路径 `return 404`。若装了 1Panel WAF，需在该精确 `location` 内加 `access_by_lua_block { }` 绕过对 WebSocket 的误杀 403。
+3. **验证**：`curl --resolve aliyun.example.com:443:<阿里云IP> https://aliyun.example.com/` 返回 404（TLS 校验通过）；经本地临时 xray 走 VLESS-WS 访问 `https://challenges.cloudflare.com/cdn-cgi/trace` 出口 IP 应为阿里云公网 IP。
+4. 本地 `.env` 填 `CFST_ALIYUN_UUID` / `CFST_ALIYUN_HOST` / `CFST_ALIYUN_ADDR` / `CFST_ALIYUN_PATH`，设 `CFST_TUNNEL_ALIYUN=1`（可选 `CFST_TUNNEL_PORT_ALIYUN=10838`），重跑 `Gen-Sub.ps1` 后执行 `Start-TunnelHK.ps1 -Ensure`。
 
 ### 部署完的本地同步
 
@@ -369,7 +385,7 @@ opencode 的免费额度按源 IP 计，所以香港机器上**绑两个 IPv4**�
 - **两个守卫：不该跑的时候就停**（2026-11-08 扩展）。守卫一：`binConfigs\config.json` 的 `remarks` 不是 `CFST-AUTO-mux`（你切到别的节点了）→ `[PAUSE]`，不白烧那个节点的流量。守卫二：`data\proxy_mode` 是 `direct`（当前网络不需要隧道，比如手机热点）→ `[PAUSE] proxy_mode=direct`，省手机流量、省换血后那 30 次握手。两个守卫都是"读不到就放行"，且每 60 秒复查、条件满足自动 `[RESUME]` 并重建指纹表。**判据与"挂哪个节点"无关**，只看隧道到底有没有在用。附带效果：热点下也跳过配置漂移重载，不会在你正常上网时重启 v2rayN；回校园后 mode 变 `proxy`，下一轮复查就恢复心跳并补上重载
 - **健康日志** `data\mux_health.log`（`round/ok/alive/newconn/backoff/elapsed_ms`，每 10 轮一行，>2MB 自动轮转）——这是现在**唯一能反映"隧道到底能不能用"的判据**（`node_life.csv` 只测 TCP，看不见软封锁）
 - **启动**：已挂进用户启动目录（`Start-KeepAlive.vbs.lnk`，与 `Start-Server.vbs.lnk` 同套路：`wscript.exe` + VBS，静默无窗口）。也可双击根目录 `Start-KeepAlive.vbs`；`CFST_KEEPALIVE=0` 关闭
-- **只保活当前额度桶（2026-12-05）**：每轮读 `data\quota_active`——`us` 读 `binConfigs\config.json` 走 10808；`hk-a` / `hk-b` 读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-` 前缀，端口跟随 10818/10828。香港桶的配置漂移（配置 mtime > xray 进程启动时间）会自动 `Start-TunnelHK.ps1 -Restart`
+- **只保活当前额度桶（2026-12-05）**：每轮读 `data\quota_active`——`us` 读 `binConfigs\config.json` 走 10808；`hk-a` / `hk-b` / `aliyun` 读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-`/`ALIYUN-` 前缀，端口跟随 10818/10828/10838（只统计 443 端口的连接，避免 SSH 等连接污染 `alive`/`newconn`）。配置漂移统一由 `Start-TunnelHK.ps1 -Ensure` 按配置内容哈希判断并按需重载
 - 代价：约 5 req/s 的 204 探测流量走源站出口（百 MB/天量级）。嫌重可以调大 `CFST_KEEPALIVE_INTERVAL`，但一旦超过 9 秒会话就会开始重连，收益归零
 
 **v2rayN 端两种接法（互不影响，可随时切）**：

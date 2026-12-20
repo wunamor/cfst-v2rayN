@@ -8,10 +8,11 @@
 # ============================================================================
 # 背景：opencode 免费模型按源 IP 计量。一个桶（源 IP）用完后，换一个出口 IP
 # 可以继续免费用（不伪造客户端标识、不买 OpenCode Go）。
-# 三个桶（data\quota_active）：
-#   us   -> v2rayN mux 整包配置（本地 10808，CF 边缘 IP）
-#   hk-a -> 香港机器 IPv4 #1（本地 xray 10818）
-#   hk-b -> 香港机器 IPv4 #2（本地 xray 10828）
+# 四个桶（data\quota_active）：
+#   us     -> v2rayN mux 整包配置（本地 10808，CF 边缘 IP）
+#   hk-a   -> 香港机器 IPv4 #1（本地 xray 10818）
+#   hk-b   -> 香港机器 IPv4 #2（本地 xray 10828）
+#   aliyun -> 阿里云机器单一出口（本地 xray 10838）
 # 杭州节点已备案，跳过。
 #
 # 触发判据：opencode 日志里出现 "Free usage limit reached"（也兼容
@@ -19,8 +20,8 @@
 # 历史错误不会误触发。
 #
 # 动作链（只在 proxy_mode=proxy 时执行）：
-#   1. 按 us -> hk-a -> hk-b -> us 找下一个桶，写 data\quota_active
-#   2. 若目标桶是香港：确保/重启本地香港隧道（scripts\Start-TunnelHK.ps1 -Restart）
+#   1. 按出口池优先级（us -> hk-a -> hk-b -> aliyun -> us）找下一个桶，写 data\quota_active
+#   2. 若目标桶是本地 xray 桶：确保/重启本地额度桶隧道（scripts\Start-TunnelHK.ps1 -Ensure）
 #   3. 发 1 条 `opencode run` 最小请求自证（走 shim，自然走新桶）
 #   4. 探针失败 -> 回滚到上一个桶，记 [ABORT]，冷却 10 分钟；
 #   5. 无论成败，把 data\shim_recycle 序号 +1（10 分钟最多 3 次）：shim 会断开
@@ -90,6 +91,7 @@ $ProbeTimeout = Get-IntEnv 'CFST_QUOTA_PROBE_TIMEOUT' 120
 $Model = $env:CFST_QUOTA_MODEL
 if ([string]::IsNullOrWhiteSpace($Model)) { $Model = 'opencode/deepseek-v4.1-flash-free' }
 $HkEnabled = ($env:CFST_TUNNEL_HK -ne '0')
+$AliEnabled = ($env:CFST_TUNNEL_ALIYUN -eq '1')
 $CooldownSec = 600   # 探针失败后的冷却，避免来回折腾
 
 # ---- opencode 日志路径 ----
@@ -156,6 +158,11 @@ if (-not $BucketOrder.Count) {
     $BucketPorts['hk-b'] = Get-IntEnv 'CFST_TUNNEL_PORT_HK_B' 10828
     $BucketOwner['hk-a'] = 'xray_hk'
     $BucketOwner['hk-b'] = 'xray_hk'
+  }
+  if ($AliEnabled) {
+    $BucketOrder += 'aliyun'
+    $BucketPorts['aliyun'] = Get-IntEnv 'CFST_TUNNEL_PORT_ALIYUN' 10838
+    $BucketOwner['aliyun'] = 'xray_hk'
   }
 }
 
@@ -541,7 +548,7 @@ function Test-HealthTracking([string]$Bucket) {
   } catch { return $false }
 }
 
-# ---- 香港隧道：委托给 Start-TunnelHK.ps1 -Ensure（幂等：配置一致时零成本返回）----
+# ---- 本地 xray 桶隧道：委托给 Start-TunnelHK.ps1 -Ensure（幂等：配置一致时零成本返回）----
 # 2026-12-17 改成委托。原先这里只判断"端口在监听就不重启"——那个约束本身是对的
 # （2026-12-13 踩过：顺手重启把会话推倒重来，紧跟的探针撞上冷启动首字节超时，
 # 日志连着三条 `[FIRSTBYTE] 隧道 5s 无响应 → 直连重试`，于是把好桶误判成"额度耗尽"），
@@ -550,7 +557,7 @@ function Test-HealthTracking([string]$Bucket) {
 function Ensure-HkTunnel([string]$Bucket) {
   $script = Join-Path $PSScriptRoot 'Start-TunnelHK.ps1'
   if (-not (Test-Path $script)) {
-    Write-Log '[WARN] 找不到 Start-TunnelHK.ps1，无法确保香港隧道为最新配置'
+    Write-Log '[WARN] 找不到 Start-TunnelHK.ps1，无法确保额度桶隧道为最新配置'
     return $false
   }
   try {
@@ -560,16 +567,16 @@ function Ensure-HkTunnel([string]$Bucket) {
     # Ensure 在"无需重载"时几秒就返回；需要重载时内部含 xray 自检 + 等端口，给 90s 上限
     if (-not $p.WaitForExit(90000)) {
       try { $p.Kill() } catch { }
-      Write-Log '[WARN] 香港隧道 Ensure 超时（90s）'
+      Write-Log '[WARN] 额度桶隧道 Ensure 超时（90s）'
       return $false
     }
     if ($p.ExitCode -ne 0) {
-      Write-Log ("[WARN] 香港隧道 Ensure 退出码 {0}" -f $p.ExitCode)
+      Write-Log ("[WARN] 额度桶隧道 Ensure 退出码 {0}" -f $p.ExitCode)
       return $false
     }
     return $true
   } catch {
-    Write-Log ("[WARN] Ensure 香港隧道失败：{0}" -f $_.Exception.Message)
+    Write-Log ("[WARN] Ensure 额度桶隧道失败：{0}" -f $_.Exception.Message)
     return $false
   }
 }
@@ -725,7 +732,7 @@ if ($Status) {
   Write-Host ("proxy模式: {0}" -f $(try { ([System.IO.File]::ReadAllText($modeFile)).Trim() } catch { '?' }))
   Write-Host ("回收序号 : {0}" -f $(if (Test-Path $recycleFile) { ([System.IO.File]::ReadAllText($recycleFile)).Trim() } else { '(未创建)' }))
   Write-Host ("探针模型 : {0}（超时 {1}s）" -f $Model, $ProbeTimeout)
-  Write-Host ("间隔     : {0}s  香港隧道启用: {1}" -f $Interval, $HkEnabled)
+  Write-Host ("间隔     : {0}s  香港隧道启用: {1}  阿里云隧道启用: {2}" -f $Interval, $HkEnabled, $AliEnabled)
   exit 0
 }
 
@@ -1027,7 +1034,7 @@ try {
             # 先自救一次再判死：隧道口没监听常常只是本地 xray 没跟上换血（docs\bugs.md #17），
             # 直接拉黑 30 分钟会让"其实一分钟就能恢复"的问题变成"整个出口不可用"。
             if ($next -ne 'us') {
-              Write-Log ("[HEAL] 桶 {0} 隧道口 {1} 未监听，先 Ensure 香港隧道再复判" -f $next, $nextPort)
+              Write-Log ("[HEAL] 桶 {0} 隧道口 {1} 未监听，先 Ensure 本地 xray 隧道再复判" -f $next, $nextPort)
               Ensure-HkTunnel $next | Out-Null
               Start-Sleep -Seconds 2
             }
@@ -1049,7 +1056,7 @@ try {
 
             if ($next -ne 'us') {
               $tunnelOk = Ensure-HkTunnel $next
-              if (-not $tunnelOk) { Write-Log ("[WARN] 香港隧道不可用，仍尝试 {0}（探针会自证）" -f $next) }
+              if (-not $tunnelOk) { Write-Log ("[WARN] 本地 xray 隧道不可用，仍尝试 {0}（探针会自证）" -f $next) }
             }
 
             Set-ActiveBucket $next

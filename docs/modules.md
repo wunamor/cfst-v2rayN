@@ -9,14 +9,14 @@
 | Main | 根 `Main.ps1` | 唯一入口，串行调度 Fetch → Ping → Gen-Sub → 台账 |
 | Fetch | `scripts\Fetch-IP.ps1` | 拉远程 CIDR 原始列表 → `data\ip.txt` |
 | Ping | `scripts\Ping-IP.ps1` | 毒瘤网段过滤 + cfst TCP 测速 + burned 冷却池轮换 → `data\surviving_ips.txt` |
-| Gen-Sub | `scripts\Gen-Sub.ps1` | 生成明文 vmess 订阅、整包 mux 订阅、香港双桶配置 |
+| Gen-Sub | `scripts\Gen-Sub.ps1` | 生成明文 vmess 订阅、整包 mux 订阅、香港双桶 + 阿里云桶配置 |
 | Check-Node-Life | `scripts\Check-Node-Life.ps1` | 存活台账（**纯 TCP，看不见软封锁**） |
 | Keep-Mux-Alive | `scripts\Keep-Mux-Alive.ps1` | mux 心跳保活，每个 CF IP 只握 1 次手 |
 | Reload-Core | `scripts\Reload-Core.ps1` | 订阅更新后内核没换 IP 时重启 v2rayN |
 | Set-OpencodeProxy | `scripts\Set-OpencodeProxy.ps1` | 判断当前网络该走隧道还是直连，写 `data\proxy_mode` |
 | Watch-OpencodeProxy | `scripts\Watch-OpencodeProxy.ps1` | 常驻守护：网络变了重新判断 + 每轮功能探针 shim |
 | Proxy-Shim | `scripts\Proxy-Shim.py` | 本地 HTTP 代理，逐连接决定直连 / 隧道 / 哪个额度桶 |
-| Start-TunnelHK | `scripts\Start-TunnelHK.ps1` | 香港双额度桶的独立 xray 实例（10818/10828） |
+| Start-TunnelHK | `scripts\Start-TunnelHK.ps1` | 香港双桶 + 阿里云桶的独立 xray 实例（10818/10828/10838） |
 | Watch-Quota | `scripts\Watch-Quota.ps1` | 额度耗尽自动换源 IP（写 `data\quota_active`）并探针自证 |
 | 本地 HTTP 守护 | 根 `Start-Server.vbs` | 只绑回环，供 v2rayN 定时拉取订阅 |
 
@@ -67,7 +67,8 @@
 - **HTTP 代理入口**：mux 配置另带一个 HTTP 入口（`CFST_LOCAL_HTTP_PORT`，默认 10809，=0 关闭），因为 opencode 这类 Bun 编译的原生二进制只认 HTTP 代理、SOCKS 直接 `UnsupportedProxyProtocol`。分流规则对 http 入口同样生效。
   - **但实测该端口并未由 v2rayN 真正监听**：v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`（只有 10808 / 10810 两个 mixed）。opencode 的 HTTP 代理入口只能认 10808（mixed 同端口同时说 SOCKS 和 HTTP）。
   - **主入口 10808 必须写 `mixed` 而不是 `socks`**（2026-11-07 定案）：v2rayN 自己生成的 inbound 全是 mixed（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`：`inbound.protocol = nameof(EInboundProtocol.mixed)`，端口 = `LocalPort + (int)protocol`，socks=+0 / socks2=+1 / socks3=+2）。我们这份整包配置覆盖了它的 inbounds，若写 `socks` 就变成"只有 mux 配置不认 HTTP"，opencode 一换到普通节点就废；写 `mixed` 后选 mux 和选普通节点都用 `127.0.0.1:10808`，一个端口通吃。
-- **出口池快照 `data\egress_pool.json`（2026-12-17 新增）**：每次刷新产出，带单调递增的 `generation`（取刷新时刻 epoch 秒）。每个成员记 `id / priority / port / owner / config / edge_count / egress_ip / colo`，其中 egress 与机房码由"走那个隧道口问一次 cloudflare trace"白拿（实测 `us=LAX / hk-a=HKG / hk-b=HKG`，零凭据、零额度成本）。另记 `direct.v6_present`（有无全局 IPv6 地址 + `::/0` 路由）——校园网实测常常**没有**，所以直连腿必须发现式注册，不能硬编两条。
+- **额度桶 xray 配置**（`CFST_TUNNEL_HK` / `CFST_TUNNEL_ALIYUN` 控制，缺配置只 `[WARN]` 跳过）：`data\xray_hk_config.json` 同时生成 hk-a（`HK-A-` × 30 个 CF 边缘 IP）、hk-b（`HK-B-` × 30）与 aliyun（`ALIYUN-` 单出口直连 443），每个入口各有 mixed inbound、独立 balancer 和分流规则副本；aliyun 的 UUID 取 `CFST_ALIYUN_UUID`（留空回退 `CFST_VMESS_UUID`），地址取 `CFST_ALIYUN_ADDR`。`egress_pool.json` 同步注册 4 个成员（`us` 10 / `hk-a` 20 / `hk-b` 30 / `aliyun` 40）。
+- **出口池快照 `data\egress_pool.json`（2026-12-17 新增）**：每次刷新产出，带单调递增的 `generation`（取刷新时刻 epoch 秒）。每个成员记 `id / priority / port / owner / config / edge_count / egress_ip / colo`，其中 egress 与机房码由"走那个隧道口问一次 cloudflare trace"白拿（实测 `us=LAX / hk-a=HKG / hk-b=HKG / aliyun=SJC`，零凭据、零额度成本）。另记 `direct.v6_present`（有无全局 IPv6 地址 + `::/0` 路由）——校园网实测常常**没有**，所以直连腿必须发现式注册，不能硬编两条。
   - 为什么要它：出口清单原先抄在三处（shim 的 `BUCKET_PORTS`、Watch-Quota 的 `$BucketOrder`、心跳的端口表），加一个出口改三处；且"消费者手里的东西是否跟上换血"没有统一判据。现在生产者唯一，比对 `gen` 就能发现过期。
   - 失败**不影响订阅**：整段包在 try 里，只打 `[WARN]`（订阅才是主产物）。
   - PS 5.1 注意：`ConvertTo-Json` 对单元素数组会塌成对象，消费方（Python）必须兼容 dict/list 两种形状。
@@ -145,10 +146,11 @@
 | 桶 | 配置来源 | 端口 | 漂移检测动作 |
 |---|---|---|---|
 | `us` | v2rayN 的 `binConfigs\config.json` | `CFST_LOCAL_SOCKS_PORT`（10808） | `schtasks /run /tn CFST-Reload-Core` |
-| `hk-a` | `data\xray_hk_config.json` 里 `HK-A-` 前缀的 outbound | 10818 | 配置 mtime 晚于 xray 启动时间或进程不存在 → `scripts\Start-TunnelHK.ps1 -Restart` |
+| `hk-a` | `data\xray_hk_config.json` 里 `HK-A-` 前缀的 outbound | 10818 | 配置内容哈希变化或进程/端口异常 → `scripts\Start-TunnelHK.ps1 -Ensure` |
 | `hk-b` | 同上，`HK-B-` 前缀 | 10828 | 同上 |
+| `aliyun` | 同上，`ALIYUN-` 前缀 | 10838 | 同上 |
 
-桶一变就重建连接指纹表并把 `$round` 归零（立即复查守卫，避免拿旧桶的 `alive` 判断新桶）。切桶时另一个桶空闲，会一次性多付约 30 次握手（设计内成本）。
+桶一变就重建连接指纹表并把 `$round` 归零（立即复查守卫，避免拿旧桶的 `alive` 判断新桶）。切桶时另一个桶空闲，会一次性多付约 30 次握手（设计内成本）。`alive`/`newconn` 只统计到节点 443 端口的已建立连接——阿里云主机同时开着 SSH(22)，不筛端口会把 SSH 连接误算成隧道存活。
 
 ## scripts\Reload-Core.ps1
 
@@ -306,6 +308,7 @@ CONNECT 成功、把客户端首包转给上游后，若 `CFST_TUNNEL_FIRSTBYTE_
 | `us` | `CFST_TUNNEL_PORT`（默认 10808） |
 | `hk-a` | 10818 |
 | `hk-b` | 10828 |
+| `aliyun` | `CFST_TUNNEL_PORT_ALIYUN`（默认 10838） |
 
 日志与 banner 都带 `bucket=`；`data\tunnel_health` 第 6 字段是 bucket，与当前桶不匹配时视为"未测量"。
 
@@ -345,11 +348,12 @@ CONNECT 成功、把客户端首包转给上游后，若 `CFST_TUNNEL_FIRSTBYTE_
 
 ## scripts\Start-TunnelHK.ps1
 
-用**独立 xray 实例**跑香港双桶，与 v2rayN 完全隔离（v2rayN 每 30 分钟重载订阅都碰不到 10818/10828）。
+用**独立 xray 实例**跑香港双桶 + 阿里云桶，与 v2rayN 完全隔离（v2rayN 每 30 分钟重载订阅都碰不到 10818/10828/10838）。
 
-- 读 `.env`（`CFST_TUNNEL_HK=0` 跳过）；xray 路径 `CFST_XRAY_PATH` 优先，否则由 `CFST_V2RAYN_DB` 推 `<root>\bin\xray\xray.exe`，`XRAY_LOCATION_ASSET` 自动推导。
+- 读 `.env`：`CFST_TUNNEL_HK=0` 且 `CFST_TUNNEL_ALIYUN!=1` 才跳过；xray 路径 `CFST_XRAY_PATH` 优先，否则由 `CFST_V2RAYN_DB` 推 `<root>\bin\xray\xray.exe`，`XRAY_LOCATION_ASSET` 自动推导。
+- **必需端口由 `xray_hk_config.json` 的 `inbounds` 推导**（配置不存在时按开关回退到 10818/10828/10838），因此只启用 aliyun 时不会去等香港端口。
 - 按命令行含 `xray_hk_config.json` 杀旧实例；先 `xray run -test` 预检配置，不过就 `[FAIL]` 不杀。
-- 隐藏启动后轮询等 10818/10828 监听；日志 `data\tunnel_hk.log`（>1MB 轮转）。
+- 隐藏启动后轮询等全部必需端口监听；日志 `data\tunnel_hk.log`（>1MB 轮转）。
 - **`-Ensure`（2026-12-17 新增，幂等自愈）**：语义是"让运行中的实例与配置一致"——端口没监听 / 进程没了 / **配置内容哈希变了** → 重启并写回标记；否则 `[SKIP]` 零成本退出。判据只写在这一处，心跳（`Invoke-HkEnsure`）和额度守护（`Ensure-HkTunnel`）都调它，不再各自复制一份。
   - **为什么用内容哈希而不是 mtime**：Gen-Sub 每轮都会重写 `xray_hk_config.json`，但边缘 IP 集合未必变化。用 mtime 就会每次刷新都重启一次 xray——2026-12-17 08:16:34 就因此白重启了一次，代价直接体现在 `mux_health.log round=70 newconn=36`。哈希记在 `data\.xray_hk_config.applied`，**只在 `[DONE]` 之后写**（启动失败绝不能把未生效的配置认领成已加载）；没有标记且实例比配置新时走 `[ADOPT]` 认领而非重启；算不出哈希时不重启（判据不明就不动进程）。
   - 开机宽限（2026-12-17）：发现端口没监听时先等 5 秒复查，并**重新取一次进程列表**。因为登录时 `Start-TunnelHK.vbs` 也在拉同一个实例，实测抢出两个 xray（pid 20780/20892），抢不到端口那个报 `[FAIL] 30s 内未就绪`、调用方收到退出码 1。
@@ -367,7 +371,7 @@ opencode 免费额度耗尽时自动换源 IP。
 - 单实例互斥量 `Local\CFST-QuotaWatch`。
 - 启动时把读取偏移置到 opencode 日志末尾（历史错误不误触发），每 `CFST_QUOTA_WATCH_INTERVAL`（默认 30s）增量匹配 `Free usage limit reached` / `AI.Error.QuotaExceeded`。
 - **只在 `data\proxy_mode=proxy` 时切桶**（热点直连时不该切桶），但**额度错误分支末尾统一调 `Invoke-ShimRecycle`**（`data\shim_recycle` 序号 +1，10 分钟内最多 3 次，时间戳记 `data\shim_recycle.hist`）——即使当前是 `direct` 也会回收连接（直连出口是共享 CGNAT IPv4 / 设备 IPv6，shim 在回收时翻转优先族）。
-- 轮换顺序 `us → hk-a → hk-b → us`；切 HK 桶前调 `Ensure-HkTunnel $next`——**只在隧道口没监听时才 `-Restart`**（原来每次都重启，会话被推倒重来，3 秒后的探针撞上冷启动的 `[FIRSTBYTE]` 超时，把好桶误判成"仍然耗尽"）。
+- 轮换顺序按 `egress_pool.json` 的 priority：`us → hk-a → hk-b → aliyun → us`（池不可用时按 `.env` 开关回退推导）；切本地 xray 桶前调 `Ensure-HkTunnel $next`，内部走 `Start-TunnelHK.ps1 -Ensure`（幂等，只在端口/进程/配置内容哈希漂移时重载；原先每次 `-Restart` 会把会话推倒重来，3 秒后的探针撞上冷启动的 `[FIRSTBYTE]` 超时，把好桶误判成"仍然耗尽"）。
 - 切换 = 写 `data\quota_active` 一行，等约 3 秒让 shim/心跳跟上，然后发一条 `opencode run --standalone -m $CFST_QUOTA_MODEL OK` 探针自证。
 - **探针成功判据 = stdout 有模型回复且无额度错误**（PS 5.1 用 `Start-Process` 启 `.cmd` shim 时 `ExitCode` 常为 `$null`，不能依赖退出码）。失败自动回滚上一个桶并冷却 600s（`[ABORT]`）。
 - 启动器解析 `Resolve-OpenCodeLauncher`（PATH 里是 `opencode.cmd` / `opencode.ps1`，没有 `opencode.exe`；可用 `CFST_OPENCODE_EXE` 覆盖）。

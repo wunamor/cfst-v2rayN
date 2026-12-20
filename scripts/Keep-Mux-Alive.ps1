@@ -221,8 +221,9 @@ function Test-SocksReady {
 
 function Get-AliveSessions([string[]]$NodeIps) {
   if (-not $NodeIps -or $NodeIps.Count -eq 0) { return -1 }
+  # 只数到节点 443 的连接：阿里云主机同时开着 SSH(22)，不筛端口会把 SSH 误算成隧道存活。
   return @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
-    Where-Object { $NodeIps -contains $_.RemoteAddress }).Count
+    Where-Object { $NodeIps -contains $_.RemoteAddress -and $_.RemotePort -eq 443 }).Count
 }
 
 # 每轮 10 位以内、每个 IP 一条连接即可，不关心内容；带轮号避免命中任何中间缓存
@@ -263,13 +264,14 @@ Write-TunnelHealth 0 0 0 'paused' 'us'
 # 顺带好处：热点下也跳过配置漂移重载，不会在你正常上网时重启 v2rayN；
 # 回校园后 mode 变 proxy，下一轮复查就自动恢复心跳并补上重载。
 $modeFile = Join-Path $ProjectRoot 'data\proxy_mode'
-# 额度桶：us = v2rayN mux（本脚本原来的唯一目标）；hk-a / hk-b = 本地香港 xray 实例的
-# 两个 mixed 入口。心跳只保活"当前在用的桶"，否则会白烧另一个桶 30 次握手。
+# 额度桶：us = v2rayN mux（本脚本原来的唯一目标）；hk-a / hk-b / aliyun = 本地 xray
+# 实例的 mixed 入口。心跳只保活"当前在用的桶"，否则会白烧另一个桶 30 次握手。
 $quotaFile = Join-Path $ProjectRoot 'data\quota_active'
 $hkConfigPath = Join-Path $ProjectRoot 'data\xray_hk_config.json'
 $UsSocksPort = $SocksPort
 $hkPortA = Get-IntEnv 'CFST_TUNNEL_PORT_HK_A' 10818
 $hkPortB = Get-IntEnv 'CFST_TUNNEL_PORT_HK_B' 10828
+$aliPort = Get-IntEnv 'CFST_TUNNEL_PORT_ALIYUN' 10838
 $V2rayNConfigPath = $env:CFST_V2RAYN_CONFIG
 if ([string]::IsNullOrWhiteSpace($V2rayNConfigPath)) {
   $dbPath = $env:CFST_V2RAYN_DB
@@ -315,13 +317,13 @@ function Test-TunnelInUse {
   } catch { return $true }
 }
 
-# ---- 额度桶（us / hk-a / hk-b）----
+# ---- 额度桶（us / hk-a / hk-b / aliyun）----
 # 读 data\quota_active；缺失或非法一律回到 us（原行为），绝不因为一个坏文件停摆。
 function Get-QuotaBucket {
   try {
     if (Test-Path $quotaFile) {
       $v = ([System.IO.File]::ReadAllText($quotaFile)).Trim().ToLower()
-      if ($v -eq 'hk-a' -or $v -eq 'hk-b') { return $v }
+      if ($v -eq 'hk-a' -or $v -eq 'hk-b' -or $v -eq 'aliyun') { return $v }
     }
   } catch { }
   return 'us'
@@ -330,13 +332,14 @@ function Get-QuotaBucket {
 function Get-BucketSocksPort([string]$Bucket) {
   if ($Bucket -eq 'hk-a') { return $hkPortA }
   if ($Bucket -eq 'hk-b') { return $hkPortB }
+  if ($Bucket -eq 'aliyun') { return $aliPort }
   return $UsSocksPort
 }
 
-# 香港桶的节点 IP 来自 data\xray_hk_config.json（tags 前缀 HK-A- / HK-B-）。
+# xray 桶的节点 IP 来自 data\xray_hk_config.json（tags 前缀 HK-A- / HK-B- / ALIYUN-）。
 # 这与"读内核真正在跑的配置"是同一原则：xray 进程跑的就是这份文件。
 function Get-HkNodeIps([string]$Bucket) {
-  $prefix = if ($Bucket -eq 'hk-b') { 'HK-B-' } else { 'HK-A-' }
+  $prefix = if ($Bucket -eq 'hk-b') { 'HK-B-' } elseif ($Bucket -eq 'aliyun') { 'ALIYUN-' } else { 'HK-A-' }
   if (-not (Test-Path $hkConfigPath)) { return @() }
   try {
     $j = Get-Content $hkConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -558,7 +561,7 @@ while ($true) {
   # 轮内持续采样连接指纹：既能数出实时会话数，也能发现"会话被重建"
   while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt ($MaxTime + 10)) {
     foreach ($cn in @(Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue |
-        Where-Object { $nodeIps -contains $_.RemoteAddress })) {
+        Where-Object { $nodeIps -contains $_.RemoteAddress -and $_.RemotePort -eq 443 })) {
       $key = $cn.RemoteAddress + '|' + $cn.LocalPort
       if (-not $tuples.ContainsKey($key)) {
         $tuples[$key] = $true

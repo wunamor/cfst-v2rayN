@@ -41,14 +41,14 @@ CFST/
 | Main | 根 `Main.ps1` | 串行调度 Fetch → Ping → Gen-Sub → 台账；`$Count = 30` 在此统一配置 | [→](docs/modules.md#mainps1根目录) |
 | Fetch | `scripts\Fetch-IP.ps1` | 拉 CIDR 原始列表 → `data\ip.txt`；空结果不覆盖旧缓存 | [→](docs/modules.md#scriptsfetch-ipps1) |
 | Ping | `scripts\Ping-IP.ps1` | TUN 守卫 + 毒瘤网段过滤 + cfst 测速 + burned 冷却池轮换 | [→](docs/modules.md#scriptsping-ipps1) |
-| Gen-Sub | `scripts\Gen-Sub.ps1` | 生成 `v2rayN_sub.txt`、整包 mux `v2rayN_mux.txt`、香港双桶配置 | [→](docs/modules.md#scriptsgen-subps1) |
+| Gen-Sub | `scripts\Gen-Sub.ps1` | 生成 `v2rayN_sub.txt`、整包 mux `v2rayN_mux.txt`、香港双桶 + 阿里云桶配置 | [→](docs/modules.md#scriptsgen-subps1) |
 | Check-Node-Life | `scripts\Check-Node-Life.ps1` | 存活台账（**纯 TCP，看不见软封锁**） | [→](docs/modules.md#scriptscheck-node-lifeps1) |
 | Keep-Mux-Alive | `scripts\Keep-Mux-Alive.ps1` | 30 路心跳保活，让每个 CF IP 只握 1 次手 | [→](docs/modules.md#scriptskeep-mux-aliveps1) |
 | Reload-Core | `scripts\Reload-Core.ps1` | 订阅更新后内核没换 IP 时提权重启 v2rayN | [→](docs/modules.md#scriptsreload-coreps1) |
 | Set-OpencodeProxy | `scripts\Set-OpencodeProxy.ps1` | 判网络身份，写 `data\proxy_mode` 一行 | [→](docs/modules.md#scriptsset-opencodeproxyps1) |
 | Watch-OpencodeProxy | `scripts\Watch-OpencodeProxy.ps1` | 网络一变重新判断 + 每轮功能探针 shim | [→](docs/modules.md#scriptswatch-opencodeproxyps1) |
 | Proxy-Shim | `scripts\Proxy-Shim.py` | 本地 HTTP 代理，逐连接决定直连/隧道/额度桶；三道闸 | [→](docs/modules.md#scriptsproxy-shimpy) |
-| Start-TunnelHK | `scripts\Start-TunnelHK.ps1` | 香港双额度桶独立 xray（10818/10828） | [→](docs/modules.md#scriptsstart-tunnelhkps1) |
+| Start-TunnelHK | `scripts\Start-TunnelHK.ps1` | 香港双桶 + 阿里云桶独立 xray（10818/10828/10838） | [→](docs/modules.md#scriptsstart-tunnelhkps1) |
 | Watch-Quota | `scripts\Watch-Quota.ps1` | 额度耗尽换源 IP（写 `data\quota_active`）并探针自证 | [→](docs/modules.md#scriptswatch-quotaps1) |
 | 本地 HTTP 守护 | 根 `Start-Server.vbs` | 只绑 127.0.0.1，供 v2rayN 拉订阅 | [→](docs/modules.md#本地-http-守护start-servervbs) |
 
@@ -77,7 +77,7 @@ CFST/
 | 当前额度桶 / 出口池 | `data\quota_active`（一行）+ `data\egress_pool.json`（成员、端口、egress IP、colo、generation） |
 | 某个出口是否已被判定耗尽 | `data\egress_ledger`（`E|member|kind|until|step|…`，`kind=quota/route`），或 `Watch-Quota.ps1 -Status` |
 | 链路故障 vs 额度故障的区分证据 | `data\tunnel_fail`（shim 写）+ `data\shim_proxy.log` 的 `[NO-EGRESS]` / `[HEAL]` / `[RECHECK]` / `member=` |
-| HK 隧道是否与配置一致 | `powershell -File scripts\Start-TunnelHK.ps1 -Check`；`-Ensure` 会报 `[SKIP]`（一致）或 `[ENSURE] …`（内容变了） |
+| 本地 xray 隧道（HK/阿里云）是否与配置一致 | `powershell -File scripts\Start-TunnelHK.ps1 -Check`；`-Ensure` 会报 `[SKIP]`（一致）或 `[ENSURE] …`（内容变了） |
 | 额度守护状态 | `powershell -File scripts\Watch-Quota.ps1 -Status` |
 | opencode 代理状态 | `powershell -File scripts\Set-OpencodeProxy.ps1 -Action Status -Probe` |
 | 心跳进程是否活着 | `Get-CimInstance Win32_Process -Filter "Name='powershell.exe'"` 找 `Keep-Mux-Alive`；崩溃原因看 `data\keepalive_crash.log`，看护重启记录看 `data\keepalive_restart.state` |

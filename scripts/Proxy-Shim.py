@@ -4,7 +4,8 @@ direct-connect and tunnel-forward based on data/proxy_mode file.
 
 Usage: python scripts/Proxy-Shim.py [--port <port>]
 Default CFST_PROXY_SHIM_PORT=10815, tunnel port CFST_TUNNEL_PORT=10808 (bucket 'us').
-The active bucket comes from data/quota_active: us (10808), hk-a (10818), hk-b (10828).
+The active bucket comes from data/quota_active: us (10808), hk-a (10818), hk-b (10828),
+aliyun (10838).
 
 Design decisions:
 - Uses plain HTTP (mixed) proxy protocol, NOT SOCKS. curl/Python/caddy/etc
@@ -112,8 +113,8 @@ HEALTH_FILE   = os.path.join(DATA_DIR, 'tunnel_health')
 # Which "quota bucket" the tunnel should use. opencode's free tier is metered per
 # source IP, so when one bucket runs out we switch the egress to another machine's
 # IP and get a fresh allowance. Values: us (v2rayN mux), hk-a, hk-b (local xray
-# instance bound to two Hong Kong IPv4s). Switching is just rewriting this file —
-# no process restart, no environment change.
+# instance bound to two Hong Kong IPv4s), aliyun (local xray direct to Aliyun).
+# Switching is just rewriting this file — no process restart, no environment change.
 QUOTA_FILE    = os.path.join(DATA_DIR, 'quota_active')
 # 回收信号：Watch-Quota 检测到额度耗尽（并切桶）后把里面的序号 +1。
 # shim 看到序号变化就断开所有已建立的连接，逼客户端重连——老连接永远不会
@@ -183,13 +184,15 @@ TUNNEL_PORT  = _env_int('CFST_TUNNEL_PORT', 10808)
 
 # Bucket -> local mixed-proxy port. Every bucket is an independent xray/v2rayN
 # listener that egresses through a different source IP:
-#   us   -> v2rayN mux profile (CF edge IPs, shown as "the US bucket")
-#   hk-a -> local xray instance, HK machine IPv4 #1
-#   hk-b -> local xray instance, HK machine IPv4 #2
+#   us     -> v2rayN mux profile (CF edge IPs, shown as "the US bucket")
+#   hk-a   -> local xray instance, HK machine IPv4 #1
+#   hk-b   -> local xray instance, HK machine IPv4 #2
+#   aliyun -> local xray instance, Aliyun single direct egress IP
 BUCKET_PORTS = {
-    'us':   TUNNEL_PORT,
-    'hk-a': _env_int('CFST_TUNNEL_PORT_HK_A', 10818),
-    'hk-b': _env_int('CFST_TUNNEL_PORT_HK_B', 10828),
+    'us':     TUNNEL_PORT,
+    'hk-a':   _env_int('CFST_TUNNEL_PORT_HK_A', 10818),
+    'hk-b':   _env_int('CFST_TUNNEL_PORT_HK_B', 10828),
+    'aliyun': _env_int('CFST_TUNNEL_PORT_ALIYUN', 10838),
 }
 DEFAULT_BUCKET = 'us'
 # Seconds to wait for a peer to *start* speaking (request headers, TLS
@@ -563,9 +566,10 @@ def read_quota() -> str:
     """
     Read data/quota_active and return a valid bucket name.
 
-    The file holds one of 'us' | 'hk-a' | 'hk-b' (anything else, or a missing
-    file, means 'us' — the existing working path). Cached on mtime so a burst of
-    connections costs one stat; a bucket switch is picked up within milliseconds.
+    The file holds one of 'us' | 'hk-a' | 'hk-b' | 'aliyun' (anything else, or a
+    missing file, means 'us' — the existing working path). Cached on mtime so a
+    burst of connections costs one stat; a bucket switch is picked up within
+    milliseconds.
     """
     global _last_quota, _last_quota_mtime
     try:

@@ -219,7 +219,7 @@ if ($muxRouteOn) {
     foreach ($r in $rawRules) {
       # v2rayN 的规则语义是「(Domain 或 IP 或 进程名) 与 Port 与 Protocol」
       # （GUI 原话见规则编辑窗口右上角），而 Xray 单条规则内 domain 与 ip 是**与**关系。
-      # 实测：XShell 那条同时写了 domain:774822.xyz 与 ip:121.41.31.91，目标域名解析到该 IP
+      # 实测：XShell 那条同时写了 domain:774822.xyz 与 ip:<源站IP>，目标域名解析到该 IP
       # 仍不匹配、被丢给均衡器走了 CF 节点。所以这里按「或」拆成两条（domain 一条、ip 一条），
       # Port/Network/Protocol 作为公共条件各自保留。
       # 注意：局部变量名不能叫 $ips —— 那是主流程的存活 IP 列表（PowerShell 变量不分大小写），
@@ -352,13 +352,14 @@ if ($muxSubOn -and $ips.Count -ge 1) {
   Write-Host "[OK] 整包 mux 订阅：$($ips.Count) 个 outbound (mux 并发 $muxConcurrency, 本地 socks $localSocksPort / $httpDesc, roundRobin, 分流 $routeSource) -> $muxPath"
 }
 
-# ---- 香港双源 IP 额度桶的本地 xray 整包配置 ----
+# ---- 额度桶本地 xray 整包配置（香港双源 IP + 阿里云单源 IP）----
 # 为什么需要它：opencode 免费额度按"源 IP / 桶"计算，一个桶用完后换出口 IP 可以继续用。
 # 香港那台机器上绑了两个 IPv4（同一域名、两条不同 WS path，源站各自 inet4_bind_address），
-# 所以是两份额外的桶（hk-a / hk-b）。这里生成的是**自己跑的 xray 配置**（对象，不是
-# v2rayN 的 JSON 数组订阅），由 Start-TunnelHK.vbs 拉起，监听 10818 / 10828 两个 mixed 入口。
-# 与 v2rayN（10808，美国桶）完全隔离：v2rayN 怎么重载都不影响这两个入口。
-# CFST_TUNNEL_HK=0 关闭；缺 CFST_HK_HOST / 两条 path 时只 [WARN] 跳过，不影响主订阅。
+# 所以是两份桶（hk-a / hk-b）；阿里云机器只有一个公网出口，直接走 443 上的 VLESS-WS，
+# 是第三份额外桶（aliyun）。这里生成的是**自己跑的 xray 配置**（对象，不是 v2rayN 的
+# JSON 数组订阅），由 Start-TunnelHK.vbs 拉起，监听 10818 / 10828 / 10838 三个 mixed 入口。
+# 与 v2rayN（10808，美国桶）完全隔离：v2rayN 怎么重载都不影响这些入口。
+# CFST_TUNNEL_HK=0 关闭香港桶；缺配置时只 [WARN] 跳过，不影响主订阅。
 $hkOn = ($env:CFST_TUNNEL_HK -ne '0')
 $hkHost = $env:CFST_HK_HOST
 $hkPathA = $env:CFST_HK_PATH_A
@@ -371,99 +372,153 @@ if ($hkPortA -le 0) { $hkPortA = 10818 }
 if ($hkPortB -le 0) { $hkPortB = 10828 }
 
 if ($hkOn -and ([string]::IsNullOrWhiteSpace($hkHost) -or [string]::IsNullOrWhiteSpace($hkPathA) -or [string]::IsNullOrWhiteSpace($hkPathB))) {
-  Write-Host '[WARN] 香港额度桶缺少配置（CFST_HK_HOST / CFST_HK_PATH_A / CFST_HK_PATH_B），本轮不生成 xray_hk_config.json'
+  Write-Host '[WARN] 香港额度桶缺少配置（CFST_HK_HOST / CFST_HK_PATH_A / CFST_HK_PATH_B），本轮跳过 hk-a / hk-b'
   $hkOn = $false
 }
 
-if ($hkOn -and $ips.Count -ge 1) {
-  # 每条 PATH 一套 30 个 outbound（一个 CF 边缘 IP 一条，tag 前缀区分桶）。
-  $hkOutbounds = @()
-  foreach ($ip in $ips) {
-    foreach ($pair in @(
-        @{ Tag = 'HK-A'; Path = $hkPathA; Prefix = 'lb-a' },
-        @{ Tag = 'HK-B'; Path = $hkPathB; Prefix = 'lb-b' })) {
-      $hkOutbounds += [ordered]@{
-        tag            = "$($pair.Tag)-$ip"
-        protocol       = 'vless'
-        settings       = [ordered]@{
-          vnext = @([ordered]@{
-            address = [string]$ip
-            port    = 443
-            users   = @([ordered]@{ id = $Uuid; encryption = 'none' })
-          })
+# 阿里云桶：单一出口 IP，不经过 Cloudflare 边缘，直接连源站 443 上的 VLESS-WS。
+# CFST_TUNNEL_ALIYUN=1 才启用；缺 host/path 时只告警跳过，不影响其他桶。
+$aliOn = ($env:CFST_TUNNEL_ALIYUN -eq '1')
+$aliHost = $env:CFST_ALIYUN_HOST
+$aliPath = $env:CFST_ALIYUN_PATH
+$aliUuid = $env:CFST_ALIYUN_UUID
+if ([string]::IsNullOrWhiteSpace($aliUuid)) { $aliUuid = $Uuid }
+$aliAddr = $env:CFST_ALIYUN_ADDR
+$aliPort = 10838
+if ([int]::TryParse($env:CFST_TUNNEL_PORT_ALIYUN, [ref]$aliPort)) { } else { $aliPort = 10838 }
+if ($aliPort -le 0) { $aliPort = 10838 }
+if ($aliOn -and ([string]::IsNullOrWhiteSpace($aliHost) -or [string]::IsNullOrWhiteSpace($aliPath) -or [string]::IsNullOrWhiteSpace($aliAddr))) {
+  Write-Host '[WARN] 阿里云额度桶缺少配置（CFST_ALIYUN_HOST / CFST_ALIYUN_ADDR / CFST_ALIYUN_PATH），本轮跳过 aliyun'
+  $aliOn = $false
+}
+
+$buildXray = ($aliOn -or ($hkOn -and $ips.Count -ge 1))
+if ($buildXray) {
+  $xrayOutbounds = @()
+  $xrayInbounds = @()
+  $xrayBalancers = @()
+  $xrayRules = @()
+
+  # 香港：每条 PATH 一套 30 个 outbound（一个 CF 边缘 IP 一条，tag 前缀区分桶）。
+  if ($hkOn -and $ips.Count -ge 1) {
+    foreach ($ip in $ips) {
+      foreach ($pair in @(
+          @{ Tag = 'HK-A'; Path = $hkPathA },
+          @{ Tag = 'HK-B'; Path = $hkPathB })) {
+        $xrayOutbounds += [ordered]@{
+          tag            = "$($pair.Tag)-$ip"
+          protocol       = 'vless'
+          settings       = [ordered]@{
+            vnext = @([ordered]@{
+              address = [string]$ip
+              port    = 443
+              users   = @([ordered]@{ id = $Uuid; encryption = 'none' })
+            })
+          }
+          streamSettings = [ordered]@{
+            network      = 'ws'
+            security     = 'tls'
+            tlsSettings  = [ordered]@{ serverName = [string]$hkHost; allowInsecure = $false }
+            wsSettings   = [ordered]@{ path = [string]$pair.Path; host = [string]$hkHost }
+          }
+          mux            = [ordered]@{ enabled = $true; concurrency = $muxConcurrency; xudpConcurrency = 16; xudpProxyUDP443 = 'reject' }
         }
-        streamSettings = [ordered]@{
-          network      = 'ws'
-          security     = 'tls'
-          tlsSettings  = [ordered]@{ serverName = [string]$hkHost; allowInsecure = $false }
-          wsSettings   = [ordered]@{ path = [string]$pair.Path; host = [string]$hkHost }
-        }
-        mux            = [ordered]@{ enabled = $true; concurrency = $muxConcurrency; xudpConcurrency = 16; xudpProxyUDP443 = 'reject' }
       }
     }
+    foreach ($hkIn in @(
+        @{ Tag = 'hk-a-in'; Port = $hkPortA },
+        @{ Tag = 'hk-b-in'; Port = $hkPortB })) {
+      $xrayInbounds += [ordered]@{
+        tag = $hkIn.Tag; listen = '127.0.0.1'; port = [int]$hkIn.Port; protocol = 'mixed'
+        settings = [ordered]@{ auth = 'noauth'; udp = $true }
+        sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
+      }
+    }
+    $xrayBalancers += [ordered]@{ tag = 'lb-a'; selector = @('HK-A-'); strategy = [ordered]@{ type = 'roundRobin' } }
+    $xrayBalancers += [ordered]@{ tag = 'lb-b'; selector = @('HK-B-'); strategy = [ordered]@{ type = 'roundRobin' } }
   }
-  $hkOutbounds += [ordered]@{ tag = 'direct'; protocol = 'freedom' }
-  $hkOutbounds += [ordered]@{ tag = 'block'; protocol = 'blackhole' }
+
+  # 阿里云：单个直连出口 + 单个 mixed 入口，tag 前缀 ALIYUN- 供心跳识别节点 IP。
+  if ($aliOn) {
+    $xrayOutbounds += [ordered]@{
+      tag            = "ALIYUN-$aliAddr"
+      protocol       = 'vless'
+      settings       = [ordered]@{
+        vnext = @([ordered]@{
+          address = [string]$aliAddr
+          port    = 443
+          users   = @([ordered]@{ id = $aliUuid; encryption = 'none' })
+        })
+      }
+      streamSettings = [ordered]@{
+        network      = 'ws'
+        security     = 'tls'
+        tlsSettings  = [ordered]@{ serverName = [string]$aliHost; allowInsecure = $false }
+        wsSettings   = [ordered]@{ path = [string]$aliPath; host = [string]$aliHost }
+      }
+      mux            = [ordered]@{ enabled = $true; concurrency = $muxConcurrency; xudpConcurrency = 16; xudpProxyUDP443 = 'reject' }
+    }
+    $xrayInbounds += [ordered]@{
+      tag = 'aliyun-in'; listen = '127.0.0.1'; port = $aliPort; protocol = 'mixed'
+      settings = [ordered]@{ auth = 'noauth'; udp = $true }
+      sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
+    }
+    $xrayBalancers += [ordered]@{ tag = 'lb-aliyun'; selector = @('ALIYUN-'); strategy = [ordered]@{ type = 'roundRobin' } }
+  }
 
   # 分流规则按入口复制一份：direct/block 原样保留，原本走 'lb' 的改成各自入口的均衡器。
-  # 这样从 10818 进来的流量只落到 HK-A 的 30 个 IP，从 10828 进来的只落到 HK-B。
-  $hkRules = @()
-  foreach ($pair in @(@{ In = 'hk-a-in'; Lb = 'lb-a' }, @{ In = 'hk-b-in'; Lb = 'lb-b' })) {
+  # 这样从 10818/10828 进来的流量只落到各自 HK 的 30 个 IP，从 10838 进来的只落到阿里云出口。
+  foreach ($pair in @(
+      @{ In = 'hk-a-in'; Lb = 'lb-a'; On = ($hkOn -and $ips.Count -ge 1) },
+      @{ In = 'hk-b-in'; Lb = 'lb-b'; On = ($hkOn -and $ips.Count -ge 1) },
+      @{ In = 'aliyun-in'; Lb = 'lb-aliyun'; On = $aliOn })) {
+    if (-not $pair.On) { continue }
     foreach ($r in $routeRules) {
       $copy = [ordered]@{}
       foreach ($k in $r.Keys) {
         if ($k -eq 'balancerTag') { $copy['balancerTag'] = $pair.Lb } else { $copy[$k] = $r[$k] }
       }
       if (-not $copy.Contains('inboundTag')) { $copy['inboundTag'] = @($pair.In) }
-      $hkRules += $copy
+      $xrayRules += $copy
     }
   }
 
-  $hkProfile = [ordered]@{
+  $xrayOutbounds += [ordered]@{ tag = 'direct'; protocol = 'freedom' }
+  $xrayOutbounds += [ordered]@{ tag = 'block'; protocol = 'blackhole' }
+
+  $xrayProfile = [ordered]@{
     # 日志写进项目 data\ 下，便于事后判断"隧道是不是根本没起来"；绝对路径避免工作目录歧义
     log      = [ordered]@{
       loglevel  = 'warning'
       output    = (Join-Path $ProjectRoot 'data\xray_hk.log')
       timestamp = $true
     }
-    inbounds = @(
-      [ordered]@{
-        tag = 'hk-a-in'; listen = '127.0.0.1'; port = $hkPortA; protocol = 'mixed'
-        settings = [ordered]@{ auth = 'noauth'; udp = $true }
-        sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
-      },
-      [ordered]@{
-        tag = 'hk-b-in'; listen = '127.0.0.1'; port = $hkPortB; protocol = 'mixed'
-        settings = [ordered]@{ auth = 'noauth'; udp = $true }
-        sniffing = [ordered]@{ enabled = $true; destOverride = @('http', 'tls'); routeOnly = $false }
-      }
-    )
-    outbounds = $hkOutbounds
+    inbounds  = @($xrayInbounds)
+    outbounds = $xrayOutbounds
     routing   = [ordered]@{
       domainStrategy = 'IPIfNonMatch'
-      balancers      = @(
-        [ordered]@{ tag = 'lb-a'; selector = @('HK-A-'); strategy = [ordered]@{ type = 'roundRobin' } },
-        [ordered]@{ tag = 'lb-b'; selector = @('HK-B-'); strategy = [ordered]@{ type = 'roundRobin' } }
-      )
-      rules = @($hkRules)
+      balancers      = @($xrayBalancers)
+      rules          = @($xrayRules)
     }
   }
 
   # 体积守卫：60 个 outbound 正常约 150 KB；异常膨胀（字符串带附加属性）时立刻失败。
-  $hkOneProbe = ConvertTo-Json -InputObject $hkOutbounds[0] -Depth 8 -Compress
-  if ($hkOneProbe.Length -gt 4000) {
-    Write-Host "[FAIL] 香港 xray 配置序列化异常：单个 outbound 达 $($hkOneProbe.Length) 字符，已中止"
+  $xrayOneProbe = ConvertTo-Json -InputObject $xrayOutbounds[0] -Depth 8 -Compress
+  if ($xrayOneProbe.Length -gt 4000) {
+    Write-Host "[FAIL] 额度桶 xray 配置序列化异常：单个 outbound 达 $($xrayOneProbe.Length) 字符，已中止"
     exit 1
   }
-  $hkText = ConvertTo-Json -InputObject $hkProfile -Depth 12
-  if ($hkText.Length -gt 400000 -or $hkText.Contains('PSPath')) {
-    Write-Host "[FAIL] 香港 xray 配置体积异常：$($hkText.Length) 字符，已中止"
+  $xrayText = ConvertTo-Json -InputObject $xrayProfile -Depth 12
+  if ($xrayText.Length -gt 400000 -or $xrayText.Contains('PSPath')) {
+    Write-Host "[FAIL] 额度桶 xray 配置体积异常：$($xrayText.Length) 字符，已中止"
     exit 1
   }
-  $hkOutPath = Join-Path -Path $ProjectRoot -ChildPath 'data\xray_hk_config.json'
-  [System.IO.File]::WriteAllText($hkOutPath, $hkText, $utf8NoBom)
-  # 只打印桶的数量与端口，不回显域名外的任何凭据
-  Write-Host "[OK] 香港额度桶配置：2 条 WS path x $($ips.Count) 个边缘 IP（mux 并发 $muxConcurrency，mixed $hkPortA / $hkPortB，roundRobin，分流 $routeSource）-> $hkOutPath"
+  $xrayOutPath = Join-Path -Path $ProjectRoot -ChildPath 'data\xray_hk_config.json'
+  [System.IO.File]::WriteAllText($xrayOutPath, $xrayText, $utf8NoBom)
+  # 只打印桶的数量与端口，不回显域名/path/UUID 等凭据
+  $hkDesc = if ($hkOn -and $ips.Count -ge 1) { "hk-a/hk-b 2 条 WS path x $($ips.Count) 个边缘 IP（mixed $hkPortA / $hkPortB）" } else { '香港桶未启用' }
+  $aliDesc = if ($aliOn) { "aliyun 1 个直连出口（mixed $aliPort）" } else { '阿里云桶未启用' }
+  Write-Host "[OK] 额度桶 xray 配置：$hkDesc；$aliDesc（mux 并发 $muxConcurrency，roundRobin，分流 $routeSource）-> $xrayOutPath"
 }
 
 # ============================================================================
@@ -534,6 +589,22 @@ try {
         colo      = [string]$eg.colo
         probe_err = [string]$eg.err
       }
+    }
+  }
+
+  if ($aliOn) {
+    # 阿里云桶与 hk-a/hk-b 共用 data\xray_hk_config.json，但只有一个直连出口 IP。
+    $eg = Get-PoolEgress ([int]$aliPort)
+    $poolMembers += [pscustomobject]@{
+      id        = [string]'aliyun'
+      priority  = 40
+      port      = [int]$aliPort
+      owner     = [string]'xray_hk'
+      config    = [string]'data\xray_hk_config.json'
+      edge_count = 1
+      egress_ip = [string]$eg.ip
+      colo      = [string]$eg.colo
+      probe_err = [string]$eg.err
     }
   }
 
