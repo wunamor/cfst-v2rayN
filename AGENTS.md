@@ -24,7 +24,7 @@ CFST/
 ├─ README.md             人读手册（部署、排障、用法）
 ├─ docs/
 │   ├─ modules.md        13 个模块的职责、参数、坑
-│   ├─ bugs.md           18 条历史 Bug（现象/根因/修法/教训）
+│   ├─ bugs.md           19 条历史 Bug（现象/根因/修法/教训）
 │   └─ conventions.md    工程约定、DPI 对抗实测数据、编码与任务约束
 ├─ scripts/              15 个脚本（扁平，不再嵌套）
 ├─ data/                 运行产物与订阅（不入库；v2rayN 从这里拉）
@@ -86,6 +86,6 @@ CFST/
 ## 文档索引
 
 - **模块细节、参数、实现坑** → `docs\modules.md`
-- **历史 Bug（18 条，含判据教训）** → `docs\bugs.md`
+- **历史 Bug（19 条，含判据教训）** → `docs\bugs.md`
 - **工程约定、DPI 对抗实测数据、源站部署、计划任务约束** → `docs\conventions.md`
 - **部署与日常操作** → `README.md`

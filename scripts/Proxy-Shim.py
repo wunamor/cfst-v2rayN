@@ -326,6 +326,15 @@ def is_quota_host(host):
 # 回收开关与轮询间隔（CFST_SHIM_RECYCLE=0 可整体关掉）
 RECYCLE_ENABLED   = (os.environ.get('CFST_SHIM_RECYCLE') or '1') != '0'
 RECYCLE_POLL      = _env_float('CFST_SHIM_RECYCLE_POLL', 5.0)
+# ---- 健康快照降级时主动断开额度主机的隧道连接（2026-12-20）----
+# 为什么需要：tunnel_health 已经连续测出当前桶不干活（如 ok=0/30）时，已经建立的
+# opencode 流式连接仍钉在那个桶的旧 mux 会话上，不会自己迁移，只能等
+# PIPE_IDLE_TIMEOUT=300s 才被回收（12-19 两次 304~307s 的 ECONNRESET 就是它）。
+# 这里只在快照明确判 bad 时切**经该桶、且早于本次快照写入时间**的额度主机连接，
+# 客户端重连即可换到新的 mux 会话/节点；不碰直连、也不改变 300s 空闲语义
+# （300s 是 Bug #13 的修复，不能退回按单方向 60s 计时）。
+HEALTH_REAP_ENABLED = (os.environ.get('CFST_SHIM_HEALTH_REAP') or '1') != '0'
+HEALTH_REAP_POLL    = _env_float('CFST_SHIM_HEALTH_REAP_POLL', 5.0)
 
 
 def af_name(family):
@@ -774,10 +783,40 @@ def read_tunnel_health():
         return None
     data = dict(_health_data)
     data['age'] = time.time() - data['epoch']
+    data['mtime'] = mtime
     # Freshness of the FILE, not just of the epoch it claims: a heartbeat that
     # froze mid-write (or a snapshot copied from yesterday) must not look fresh.
     data['file_age'] = max(0.0, time.time() - mtime)
     return data
+
+
+def snapshot_health_verdict(bucket: str):
+    """
+    只看 data/tunnel_health 快照判断该桶好坏（不看 _probe_ok_until 探测信任）。
+
+    Returns (level, reason)，level 取值与 tunnel_health_usable 一致：
+      'good'    快照新鲜、桶匹配、心跳在跑且成功率达标
+      'bad'     快照明确测出这个桶不干活（ok=0 或成功率低于阈值）
+      'unknown' 无快照 / 桶不符 / 心跳暂停 / 过期 / 无样本
+    """
+    health = read_tunnel_health()
+    if not health:
+        return 'unknown', '无快照'
+    snap_bucket = health.get('bucket') or ''
+    if snap_bucket != bucket:
+        return 'unknown', f"快照桶={snap_bucket or 'unknown'} 与活动桶不符"
+    if health['state'] != 'running':
+        return 'unknown', f"心跳状态={health['state']}"
+    if health['age'] > HEALTH_MAX_AGE_MIN or health['file_age'] > HEALTH_MAX_AGE_MIN:
+        return 'unknown', f"快照过期 {int(max(health['age'], health['file_age']))}s"
+    if health['total'] <= 0:
+        return 'unknown', '无样本'
+    rate = health['ok'] / health['total']
+    if health['ok'] <= 0:
+        return 'bad', f"ok=0/{health['total']} 全失败"
+    if rate < HEALTH_MIN_RATE:
+        return 'bad', f"ok={health['ok']}/{health['total']} ({rate:.0%})"
+    return 'good', f"ok={health['ok']}/{health['total']} ({rate:.0%})"
 
 
 def tunnel_health_usable(bucket: str):
@@ -800,25 +839,7 @@ def tunnel_health_usable(bucket: str):
     trusted_until = _probe_ok_until.get(bucket, 0.0)
     if trusted_until > now:
         return 'good', f"探测实测可用（剩余 {int(trusted_until - now)}s）"
-
-    health = read_tunnel_health()
-    if not health:
-        return 'unknown', '无快照'
-    snap_bucket = health.get('bucket') or ''
-    if snap_bucket != bucket:
-        return 'unknown', f"快照桶={snap_bucket or 'unknown'} 与活动桶不符"
-    if health['state'] != 'running':
-        return 'unknown', f"心跳状态={health['state']}"
-    if health['age'] > HEALTH_MAX_AGE_MIN or health['file_age'] > HEALTH_MAX_AGE_MIN:
-        return 'unknown', f"快照过期 {int(max(health['age'], health['file_age']))}s"
-    if health['total'] <= 0:
-        return 'unknown', '无样本'
-    rate = health['ok'] / health['total']
-    if health['ok'] <= 0:
-        return 'bad', f"ok=0/{health['total']} 全失败"
-    if rate < HEALTH_MIN_RATE:
-        return 'bad', f"ok={health['ok']}/{health['total']} ({rate:.0%})"
-    return 'good', f"ok={health['ok']}/{health['total']} ({rate:.0%})"
+    return snapshot_health_verdict(bucket)
 
 
 # ── Per-bucket breaker + background probe ─────────────────────────────
@@ -1384,6 +1405,13 @@ async def _tunnel_retry(host, port, bucket, first):
     return None
 
 
+def _set_pair_direct(client_w):
+    """首字节闸改走直连后更新元数据，健康回收不应再把它当成经桶隧道连接。"""
+    meta = _pair_meta.get(client_w)
+    if meta is not None:
+        meta['via_tunnel'] = False
+
+
 async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, bucket,
                                     break_trial=False):
     """
@@ -1496,6 +1524,7 @@ async def pipe_with_firstbyte_guard(client_r, client_w, up_r, up_w, host, port, 
                       f'隧道 {FIRSTBYTE_TIMEOUT}s 无响应 → 直连重试')
         _close_all(up_w)
         _active_pairs[client_w] = direct_w
+        _set_pair_direct(client_w)
         try:
             direct_w.write(first)
             await direct_w.drain()
@@ -1565,6 +1594,9 @@ _conn_sem = None
 # 用 dict 而不是 set：首字节闸降级/重试会换掉下游 socket，表里必须能跟着换，
 # 否则 [RECYCLE] 关的是已经死掉的那条，真正在用的连接一个都没断。
 _active_pairs = {}
+# 每条活动连接的来源信息 {客户端 writer: host/bucket/created/via_tunnel}，
+# 供健康降级回收只切"经该桶的额度主机（opencode）连接"，不误伤直连与普通主机。
+_pair_meta = {}
 
 
 async def handle_client(reader, writer):
@@ -1743,6 +1775,12 @@ async def _handle_client(reader, writer):
         
         # 登记到回收表：切桶/换网后这些连接必须被主动断开，客户端才会用新出口重连
         _active_pairs[writer] = downstream_tr
+        _pair_meta[writer] = {
+            'host': dest_host,
+            'bucket': bucket,
+            'created': time.time(),
+            'via_tunnel': mode_used.split('->')[-1] == 'proxy',
+        }
         registered = True
 
         # ---- Step 5: Answer the client, then forward ----
@@ -1816,6 +1854,7 @@ async def _handle_client(reader, writer):
     finally:
         if registered:
             _active_pairs.pop(writer, None)
+            _pair_meta.pop(writer, None)
         await _close_writers(writer)
 
 
@@ -1861,6 +1900,65 @@ async def recycle_watcher():
                   f'{"（固定族，不翻转）" if _PINNED_AF is not None else "（下次重连生效）"}')
 
 
+def _select_health_victims(bucket: str, cutoff: float):
+    """
+    挑出健康降级时需要断开的连接对：经该桶隧道、额度主机、且早于快照写入时间。
+    Returns: [(client_writer, upstream_writer), ...]
+    """
+    victims = []
+    for client_w, meta in list(_pair_meta.items()):
+        if not meta.get('via_tunnel') or meta.get('bucket') != bucket:
+            continue
+        if not is_quota_host(meta.get('host', '')):
+            continue
+        if meta.get('created', 0.0) > cutoff:
+            continue
+        upstream_w = _active_pairs.get(client_w)
+        if upstream_w is not None:
+            victims.append((client_w, upstream_w))
+    return victims
+
+
+async def health_reaper():
+    """
+    健康快照判 bad 时，断开经该桶的额度主机（opencode）旧隧道连接。
+
+    触发条件：data/tunnel_health 明确是 bad（新鲜、桶匹配、running、ok=0 或
+    成功率低于阈值）。只处理本次坏快照写入之前建立的连接，避免把坏快照之后
+    刚重连的新连接又立刻切断；同一份快照只处理一次。正常快照 / 未知 / 暂停
+    一律不动连接，直连与普通主机也不动。关闭后由客户端自行重连，换新的 mux 会话。
+    """
+    if not HEALTH_REAP_ENABLED:
+        write_log('[HEALTH-CUT] 已禁用（CFST_SHIM_HEALTH_REAP=0）')
+        return
+    seen = {}                                  # bucket -> 已处理的坏快照键
+    while True:
+        await asyncio.sleep(HEALTH_REAP_POLL)
+        try:
+            health = read_tunnel_health()
+            if not health or not health.get('bucket'):
+                continue
+            bucket = health['bucket']
+            level, reason = snapshot_health_verdict(bucket)
+            if level != 'bad':
+                continue
+            # 同一份快照只切一次；心跳每轮写新 epoch，持续的坏桶每轮至多回收一次。
+            key = (health['epoch'], health['ok'], health['total'], health['alive'])
+            if seen.get(bucket) == key:
+                continue
+            seen[bucket] = key
+            cutoff = health.get('mtime', float(health['epoch']))
+            victims = _select_health_victims(bucket, cutoff)
+            if not victims:
+                continue
+            for client_w, upstream_w in victims:
+                _close_all(client_w, upstream_w)
+            write_log(f'[HEALTH-CUT] bucket={bucket} 快照 {reason}，'
+                      f'断开 {len(victims)} 条经该桶的额度主机连接（客户端将重连）')
+        except Exception as exc:
+            write_log(f'[HEALTH-CUT] 巡检异常：{type(exc).__name__}: {str(exc)[:120]}')
+
+
 # ── Main ──────────────────────────────────────────────────────────────
 _server = None
 _shutting_down = False
@@ -1886,6 +1984,7 @@ async def main_loop():
     _start_lag_watchdog()
     _conn_sem = asyncio.Semaphore(MAX_CONNECTIONS)
     asyncio.ensure_future(recycle_watcher())
+    asyncio.ensure_future(health_reaper())
     
     # Register signal handlers (limited Windows support)
     for sig_name in ('SIGINT', 'SIGTERM'):

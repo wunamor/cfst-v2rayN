@@ -290,6 +290,12 @@ CONNECT 成功、把客户端首包转给上游后，若 `CFST_TUNNEL_FIRSTBYTE_
 - 非额度主机的行为**一字未改**：仍然立刻直连重试（那是 #14"程序启动不再卡 8~25 秒"的修复，不能回退）。
 - 启动 banner 现在会打印 `pool_gen / ledger=<条数> / direct=<成员> / blocked=<被台账挡住的> / quota_fallback=<模式>`，切换后一眼可核对状态。
 
+**健康快照降级回收（2026-12-20）**
+
+- 背景：`tunnel_health` 已测出当前桶不干活（如 `ok=0/30`）时，已经建立的 opencode 流式连接仍钉在旧 mux 会话上，不会自己迁移；它只能等 `CFST_PIPE_IDLE_TIMEOUT=300s` 才被回收（12-19 两次 304~307s 的 `ECONNRESET` 正是 `[IDLE]` 到点）。真长思考（reasoning 字节持续流动）不受 300s 影响，不能退回按单方向 60s 计时（`bugs.md` #13）。
+- 行为：`Proxy-Shim.py` 的 `health_reaper()` 每 `CFST_SHIM_HEALTH_REAP_POLL`（默认 5s）读快照；仅当快照新鲜、桶匹配快照桶、`running`、有样本，且 `ok=0` 或成功率低于 `CFST_TUNNEL_HEALTH_MIN_RATE`（即 `snapshot_health_verdict` 判 `bad`，不看后台探测信任缓存）时，断开经该桶的**额度主机**（`CFST_QUOTA_HOSTS`，默认 `opencode.ai`）隧道连接（`via_tunnel` 且 host 命中后缀），记 `[HEALTH-CUT] bucket=<x> 快照 ok=… 断开 N 条经该桶的额度主机连接（客户端将重连）`。
+- 边界：只切**早于本次快照文件 mtime 建立**的连接，且同一份快照只处理一次，避免把坏快照之后刚重连的新连接反复切掉；`good`/`unknown`/`paused`、桶不符、直连（`direct`/`*->direct`/首字节兜底改直连）和普通主机一律不动。客户端重连时重新读 `quota_active` 并拿新 mux 会话，预期由 5 分钟降到下一轮心跳。直连模式（热点）黑洞没有隧道健康快照，不在覆盖范围；非额度主机仍沿用 300s 空闲回收。`CFST_SHIM_HEALTH_REAP=0` 可关闭。
+
 ### 其它关键行为
 
 **额度桶选择**：`proxy` 模式不写死 10808，而是每条连接读 `data\quota_active`（按 mtime 缓存，读不到按 `us`）：

@@ -321,3 +321,17 @@ us   (10808) : 204 1.6s  | 204 1.2s  | 204 1.2s      ← 但 us 额度已用完
 4. **切换成功时从不记旧桶的账**（当晚 20:07 实录）：hk-a 报额度耗尽触发熔断后切到 hk-b 成功，可 `egress_ledger` 依旧是空的——原实现只在**目标桶探针失败**时写 `quota`，成功分支只清目标桶的旧记录，从不写刚被判耗尽的 `$prev`。后果：旧桶在台账里仍是"健康"的，下一次换桶按顺序轮回去还会选中它（要么再撞 429，要么重启后这份知识直接丢掉）。修法：新增 `Set-PrevBucketQuotaLedger`，在 `$probe.Ok` 分支把 `$prev` 按同样阶梯记 `quota`；门槛与预检一致，只认 `Get-ShimPathSince` 窗口内 `tunnel > 0`（纯直连已被预检拦去记直连腿，`tunnel=0 且 direct=0` 属不可归因、宁可不记）。已按新代码当晚会写的值补录了 hk-a（step=0，8h 后复探），并只重启 `Watch-Quota`（不碰 shim / 心跳 / xray，**零握手成本**）让 `ef8a7ad` 的直连归因与本修复一起生效。
 
 **追加教训**：改判据链路时，**写入端和读取端要一起测**——6 个 shim 用例全绿，却盖住了"读端根本看不懂新标记"这个真 bug。判据函数的验证要用真实日志样本喂，而不是靠人眼读代码。
+
+## 19. 长思考停在半路像"卡死"：真长思考与 300s 才回收的僵死隧道连接混在一起
+
+**现象**（2026-12-20 排查）：校园网下 opencode 有时超过 2 分钟只在 thinking 不出内容；断开重试可能恢复也可能继续卡。DB `session_message` 里 12-18~12-20 的 938 条生成中位 7.3s、p90 25.8s、≥120s 8 条；12-19 19:01:40 `provider.transport: Connection lost while reading the response: ECONNRESET`（307s）和 20:40:58 `aborted: Step interrupted`（304s）恰好对齐 shim 的 `[IDLE]` 日志。
+
+**根因（两类叠加，不是同一个问题）**：
+1. **真长思考**：`variant=high` 的 free 模型常产出 5k–30k reasoning tokens（15:15 30.8k/187s，15:26 26k/1081s），期间 reasoning 字节持续在流（72–210 tok/s），只是没有 `content` 文本可显示；重试仍会再次长思考。
+2. **链路死了但 shim 要等 300s**：整条连接空闲 `CFST_PIPE_IDLE_TIMEOUT=300s` 才回收（Bug #13 的修复，不能退回按单方向 60s 计时）。当 `tunnel_health` 已测出当前桶不干活（如 12-19 18:58 `ok=0/30`）时，已建立的 opencode 连接仍钉在旧 mux 会话上；直到 300s 到点 `[IDLE]` 才断，客户端看到的就是 304~307s 后 ECONNRESET。12-19 20:40 那次则是热点直连模式，直连黑洞同样在 300s 才触发。
+
+**修法（A2，只针对有健康证据的隧道桶）**：`Proxy-Shim.py` 新增后台 `health_reaper()`（`CFST_SHIM_HEALTH_REAP` 默认 1，`CFST_SHIM_HEALTH_REAP_POLL` 默认 5s）：`snapshot_health_verdict()` 判快照为 `bad`（新鲜、桶匹配、`running`、`ok=0` 或成功率低于 `CFST_TUNNEL_HEALTH_MIN_RATE`）时，只断开**经该桶、`CFST_QUOTA_HOSTS`（opencode）、且早于本次快照文件 mtime 建立**的活动连接（`[HEALTH-CUT]`），让客户端重连拿新的 mux 会话/节点；同一份快照只切一次，后续仍坏的快照才切新建的旧连接。直连、普通主机、`good`/`unknown`/`paused` 不动；`CFST_PIPE_IDLE_TIMEOUT` 保持 300s 不变（不重犯 #13）。直连模式（热点）黑洞没有隧道健康快照，不在覆盖范围。
+
+**验证**：隔离临时目录 + 假隧道/直连回声服务，验证坏快照切掉 2 条经桶 opencode 隧道连接、保留普通主机和直连配额主机、坏快照之后新建的连接不被同一快照误切、下一份坏快照才切它；第二轮新快照计数 1 条，`[HEALTH-CUT]` 行与日志一致。
+
+**教训**：**"没有字节"不等于"模型在思考"，也不等于"链路立刻死"**。看流式长回答要分三层：有没有字节在流（真长思考）、隧道桶健康快照（链路层证据）、空闲回收阈值（兜底）。有证据时按证据快速回收对应桶的连接，不要靠把全局超时调小（会重蹈 #13），也不要等 5 分钟。
