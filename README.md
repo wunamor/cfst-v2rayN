@@ -74,7 +74,8 @@ Copy-Item .env.example .env
 | `CFST_LOCAL_HTTP_PORT` | mux 配置里额外的 **HTTP 代理入口**端口（0=关闭）。注意：实测 v2rayN 对 `ConfigType=Custom` 会按自己的规则重写 `inbounds`，这个 10809 并不在监听——要 HTTP 代理口请用 10808（mixed，同端口同时说 SOCKS 和 HTTP） | `10809` |
 | `CFST_PROXY_SHIM_PORT` | `Proxy-Shim.py` 的监听端口，也就是 `HTTPS_PROXY` **永久指向**的端口。别贴着 xray 的端口段（实测它占 10808/10810/10812 且会随 inbound 数量漂移） | `10815` |
 | `CFST_TUNNEL_PORT` | shim 在 `proxy` 模式下转发到的隧道入口（v2rayN 的 mixed 口） | `10808` |
-| `CFST_TUNNEL_HEALTH_MIN_RATE` | **健康门控**：心跳快照里成功率低于此值时，shim 直接把连接走直连（隧道"活着但不干活"的兜底） | `0.8` |
+| `CFST_TUNNEL_HEALTH_MIN_RATE` | **新建连接门控**：隧道成功率低于此值时，shim 直接把连接送直连（这是**恢复**阈值） | `0.8` |
+| `CFST_TUNNEL_HEALTH_BAD_RATE` / `CFST_TUNNEL_HEALTH_BAD_STREAK` | **降级侧迟滞**（2026-12-24）：成功率 <= 此值、且连续这么多份**不同**快照，才把桶判坏。单阈值会在噪声带里来回抖，每次抖动都可能让直连腿吃 429 并被记进台账（`docs/bugs.md` #22） | `0.6` / `2` |
 | `CFST_TUNNEL_HEALTH_MAX_AGE` | 健康快照超过这么多秒没刷新就当作"没在测"（2026-12-11 起闸门 fail-closed，见下一行） | `60` |
 | `CFST_HEALTH_MAX_AGE_MIN` | **闸门判"未知"的分钟数**：快照缺失 / 桶名与 `quota_active` 不符 / `paused` / 超过这么多分钟没更新 → 直接走直连，并在后台做一次真实探测。旧的 fail-open 让"心跳整天没测 hk-a"变成"每个新连接先等 8 秒" | `10` |
 | `CFST_TUNNEL_FIRSTBYTE_TIMEOUT` | **首字节兜底**：CONNECT 通了但这么多秒内上游一个字节都不回，就断开改直连并重放首包（只对 443 的 CONNECT 生效）。2026-12-11 从 8 收紧到 2 | `2` |
@@ -193,10 +194,17 @@ opencode 的免费模型按**源 IP** 计量。一个源 IP 用完后，把出�
 
 | 桶 | 出口 | 本地入口 | 说明 |
 | --- | --- | --- | --- |
-| `us` | 美国源站（经 CF 优选 IP） | `127.0.0.1:10808`（v2rayN mux） | 默认桶，即原来的整条链路 |
+| `us` | v2rayN 的 10808（**端口别名**，不是"美国源站"的同义词） | `127.0.0.1:10808`（v2rayN） | 默认桶。出口取决于 v2rayN **当前跑的那份配置**：只有内核 remarks 是 `CFST-AUTO-mux` 时它才是我们的美国源站，见下方"出口身份" |
 | `hk-a` | 香港机器 IPv4 #1 | `127.0.0.1:10818`（独立 xray） | 同一域名、不同 WS path，源站 `inet4_bind_address` 绑不同源 IP |
 | `hk-b` | 香港机器 IPv4 #2 | `127.0.0.1:10828`（独立 xray） | 同上 |
 | `aliyun` | 阿里云主机公网 IP | `127.0.0.1:10838`（独立 xray） | 443 上 OpenResty 反代到本机 sing-box VLESS-WS，单一出口 IP |
+
+
+**出口身份（2026-12-24 补，`docs/bugs.md` #22）**：额度按**出口 IP** 计，桶名只是别名，所以"能不能用这个桶"要先问"它的出口是谁"。
+
+- `us` 尤其容易误会：10808 是 v2rayN 内核，你选哪个 profile 它就是哪个出口。守护（`Watch-Quota.ps1` 的 `Test-BucketIdentity`）要求内核 remarks 必须是 `CFST-AUTO-mux`，否则把 `us` 当"身份不明"——既不作为切换目标，也不把额度错误按 8h 阶梯记在它头上。
+- **在需要 opencode 有额度的时候，别在 v2rayN GUI 里切 profile / 点"更新订阅"**：内核一重载，30 条 mux 会话全部作废，心跳下一轮就是几十次 TLS 握手（实测 `newconn=311`），校园网当场开始数你 —— 结果是 us/hk-a/hk-b 一起被软封锁，只有阿里云（一条到阿里云的直连 TLS）不受影响。
+- 看每个桶的身份判定：`powershell -File scripts\Watch-Quota.ps1 -Status`；要人工切桶或清台账：`-SwitchBucket <桶>` / `-Clear <成员|all>`（不用重启守护）。
 
 杭州节点已备案，跳过不用。
 

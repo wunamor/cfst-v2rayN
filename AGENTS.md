@@ -66,6 +66,9 @@ CFST/
 10. **禁止在流水线里加"用真实 SNI 逐个复核节点"**——单次不触发，成批复核就是团灭特征。
 11. **承担周期性维护的常驻进程必须有外部看护，且不能静默死亡**：隐藏启动（wscript）+ `$ErrorActionPreference='Stop'` + 无 stderr 落盘 = 死了毫无痕迹。心跳保活此前既无 `trap` 又无人监管，一死 8 小时，连带香港桶不再重载配置——隧道用的还是换血前那批烧掉的 IP，最终伪装成"额度用完"（见 `docs\bugs.md` #17）。现在：脚本级 `trap` 落 `keepalive_crash.log`，进程级看护在 `Watch-OpencodeProxy.ps1`。
 
+12. **桶名不是出口身份**。额度按**出口 IP** 计，所以任何"按桶归因"的前提是该桶的出口可指认：`us` 只是 v2rayN 的 10808，内核不跑 `CFST-AUTO-mux` 时它就不是我们的美国源站。判据只写在 `Watch-Quota.ps1` 的 `Test-BucketIdentity` 一处，`egress_pool.json` 只留证据（`kernel_remarks` / `kernel_nodes`）不留结论。身份不明的桶：**不选它、不回滚到它、不把 8h quota 台账记在它头上**（只给 route 30min）。直连腿（CGNAT/热点，IP 会变）一律短冷却。
+13. **会造成代价的判定必须双阈值**。shim 的健康门控原先单阈值 0.8，在软封锁边缘同一分钟内 22/30 判坏、24/30 判好，来回把连接送去直连 → 直连吃 429 → 被记进台账 → 凑成"隧道判坏 + 直连被锁"的 `[NO-EGRESS]` 死锁。现在：降级 `<= 0.6` 且连续 2 份不同快照，恢复 `>= 0.8`，中间带维持原判。同理"劣化越久值越大"的量（心跳退避）不允许原样进定宽转换（#21）。
+
 ## 判据速查
 
 | 想知道 | 看哪里 |
@@ -78,7 +81,7 @@ CFST/
 | 某个出口是否已被判定耗尽 | `data\egress_ledger`（`E|member|kind|until|step|…`，`kind=quota/route`），或 `Watch-Quota.ps1 -Status` |
 | 链路故障 vs 额度故障的区分证据 | `data\tunnel_fail`（shim 写）+ `data\shim_proxy.log` 的 `[NO-EGRESS]` / `[HEAL]` / `[RECHECK]` / `member=` |
 | 本地 xray 隧道（HK/阿里云）是否与配置一致 | `powershell -File scripts\Start-TunnelHK.ps1 -Check`；`-Ensure` 会报 `[SKIP]`（一致）或 `[ENSURE] …`（内容变了） |
-| 额度守护状态 | `powershell -File scripts\Watch-Quota.ps1 -Status` |
+| 额度守护状态 / 每桶出口身份 | `powershell -File scripts\Watch-Quota.ps1 -Status`（人工切桶 `-SwitchBucket`、清台账 `-Clear`） |
 | opencode 代理状态 | `powershell -File scripts\Set-OpencodeProxy.ps1 -Action Status -Probe` |
 | 心跳进程是否活着 | `Get-CimInstance Win32_Process -Filter "Name='powershell.exe'"` 找 `Keep-Mux-Alive`；崩溃原因看 `data\keepalive_crash.log`，看护重启记录看 `data\keepalive_restart.state` |
 | 订阅有没有真正生效 | 对比 `guiConfigs\*.json` / `binConfigs\config.json` / `data\surviving_ips.txt` 的 IP 集合与 mtime |

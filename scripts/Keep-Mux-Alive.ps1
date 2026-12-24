@@ -227,10 +227,12 @@ function Get-AliveSessions([string[]]$NodeIps) {
 }
 
 # 每轮 10 位以内、每个 IP 一条连接即可，不关心内容；带轮号避免命中任何中间缓存
-function Get-RoundArgs([int]$RoundNo) {
+# $N = 本轮并发数（= 本轮要保温的 mux 会话数）。不等于 $Concurrency：切桶/重载后的
+# 头几轮按阶梯起步（见 Start-Warmup），否则 30 路同时新建就是 30+ 次 TLS 握手。
+function Get-RoundArgs([int]$RoundNo, [int]$N) {
   $a = @(
     '-s', '--max-time', "$MaxTime",
-    '--parallel', '--parallel-max', "$Concurrency",
+    '--parallel', '--parallel-max', "$N",
     # 故意**不发** Connection: close。实测（2026-11-07 校园网）：发 close 时流一结束
     # mux 会话就留不住，每轮 newconn 几乎等于 ok（= 每轮重新握手 30 次，越保活越糟）；
     # 不发 close 让 30 条流在整轮里保持打开，连接四元组能连续 75 秒不变、重连数为 0。
@@ -239,11 +241,33 @@ function Get-RoundArgs([int]$RoundNo) {
     '-x', "socks5h://127.0.0.1:$SocksPort",
     '-w', "%{http_code}\n"
   )
-  for ($i = 1; $i -le $Concurrency; $i++) {
+  for ($i = 1; $i -le $N; $i++) {
     # -o 只对它后面紧跟的那个 URL 生效，必须逐个配对，否则响应体会污染 -w 输出
     $a += @('-o', 'NUL', "http://$TargetHost$TargetPath`?ka=${RoundNo}_$i")
   }
   return $a
+}
+
+# ---- 冷启动阶梯（2026-12-24）----
+# 切桶、隧道重载、守卫恢复之后，30 路并发同时新建 = 一轮就是几十次 TLS 握手。实测
+# hk-b 在 19:36-19:37 两轮 newconn=305 / 311，正是校园网 DPI 记账要抓的形态：越猛越封，
+# 封了以后 ok 掉到 22/30 甚至 0/30，shim 门控跟着抖，最后把额度错误算到直连头上。
+# 所以指纹表一重建就按 8 → 16 → $Concurrency 爬坡：慢一轮拿到全部节点，但不会自杀。
+$script:WarmSteps = @(8, 16)
+$script:WarmIdx = 0   # 启动也从 8 路起步：进程刚拉起时那 30 路同样是 30 次握手
+
+function Start-Warmup([string]$Why) {
+  $script:WarmIdx = 0
+  Write-Health "[WARMUP] $Why → 并发按 $($script:WarmSteps -join '→')→$Concurrency 爬坡（避免一轮几十次握手）"
+}
+
+function Get-RoundConcurrency {
+  if ($script:WarmIdx -lt $script:WarmSteps.Count) {
+    $n = [Math]::Min($Concurrency, [int]$script:WarmSteps[$script:WarmIdx])
+    $script:WarmIdx++
+    return $n
+  }
+  return $Concurrency
 }
 
 Write-Host "[RUN] 心跳保活启动：$Concurrency 路并发背靠背，轮间睡 ${Interval}s，单请求超时 ${MaxTime}s -> http://$TargetHost$TargetPath（socks 端口跟随 data\quota_active）"
@@ -421,6 +445,7 @@ function Update-HkTunnelIfDrifted {
   $script:nodeIps = $fresh
   $script:tuples = @{}
   $script:winNewConn = 0
+  Start-Warmup '香港隧道已按最新配置重载'
   Write-Health "[ROTATE] 香港隧道已重载（节点 $($fresh.Count) 个），指纹表重建（下一轮 newconn = 换血成本）"
   Start-Sleep -Seconds 2
   return $true
@@ -438,6 +463,7 @@ while ($true) {
     $winNewConn = 0
     $waitLogged = $false
     $round = 0          # 立刻复查一次守卫（proxy_mode=direct 时不该在新桶上白跑心跳）
+    Start-Warmup "额度桶切到 $bucket"
     Write-Host "[BUCKET] 额度桶切到 $bucket（socks 127.0.0.1:$SocksPort，节点 $($nodeIps.Count) 个），指纹表重建"
     Write-Health "[BUCKET] 额度桶 -> $bucket（socks $SocksPort，节点 $($nodeIps.Count)），指纹表重建"
   }
@@ -506,6 +532,7 @@ while ($true) {
       $pausedReason = ''
       $nodeIps = Get-NodeIpsForBucket $bucket
       $tuples = @{}
+      Start-Warmup '守卫恢复（重新开跑就是冷启动）'
     }
   }
 
@@ -528,6 +555,7 @@ while ($true) {
             $nodeIps = $fresh
             $tuples = @{}
             $winNewConn = 0
+            Start-Warmup 'us 桶重载完成（新节点集合就是全新的一批连接）'
             Write-Health '[ROTATE] 重载完成，按新配置重建指纹表（下一轮 newconn = 本次换血的握手成本）'
           }
         }
@@ -551,12 +579,16 @@ while ($true) {
     if ($changed -and $fresh.Count -gt 0) {
       $nodeIps = $fresh
       $tuples = @{}
+      Start-Warmup '换血：节点集合变了'
       Write-Health "[ROTATE] 节点集合已变化（换血），指纹表重建"
     }
   }
 
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $proc = Start-Process -FilePath $curl -ArgumentList (Get-RoundArgs $round) `
+  # 本轮并发数（爬坡期 < $Concurrency）。分母必须跟着它走，否则 8 路成功会被写成 8/30，
+  # shim 的门控当场把好隧道判成坏的。
+  $roundConc = Get-RoundConcurrency
+  $proc = Start-Process -FilePath $curl -ArgumentList (Get-RoundArgs $round $roundConc) `
     -WindowStyle Hidden -PassThru -RedirectStandardOutput $codeFile
   # 轮内持续采样连接指纹：既能数出实时会话数，也能发现"会话被重建"
   while (-not $proc.HasExited -and $sw.Elapsed.TotalSeconds -lt ($MaxTime + 10)) {
@@ -578,15 +610,15 @@ while ($true) {
   Remove-Item $codeFile -Force -ErrorAction SilentlyContinue
   $ok = @($codes | Where-Object { $_ -match '^(200|204|206)$' }).Count
   $total = $codes.Count
-  if ($total -eq 0) { $total = $Concurrency }
+  if ($total -eq 0) { $total = $roundConc }
   $alive = Get-AliveSessions $nodeIps
   # 每轮都写：shim 靠它判断隧道是否还值得用（判据来自实测，不是端口是否存在）
   Write-TunnelHealth $ok $total $alive 'running' $bucket
 
-  $healthy = ($ok -ge [Math]::Max(1, [int]($Concurrency * 0.8)))
+  $healthy = ($ok -ge [Math]::Max(1, [int]($roundConc * 0.8)))
   if ($healthy) {
     if ($badStreak -ge 3) {
-      $recMsg = "round=$round ok=$ok/$total alive=$alive newconn=$winNewConn 链路恢复"
+      $recMsg = "round=$round bucket=$bucket ok=$ok/$total alive=$alive newconn=$winNewConn 链路恢复"
       Write-Host "[OK] $recMsg"
       Write-Health "[OK] $recMsg"
     }
@@ -595,13 +627,17 @@ while ($true) {
   } else {
     $badStreak++
     # 自适应退避：链路已经不行时继续高频猛打只会把它彻底打死
-    # （2026-11-07 实测：热点上 30 路 × 6 秒猛打约 5 分钟后，整条链路连同 google 一起超时）
-    $backoff = [Math]::Min(8, [Math]::Max(1, [int]([Math]::Pow(2, [Math]::Max(0, $badStreak - 1)))))
+    # （2026-11-07 实测：热点上 30 路 × 6 秒猛打约 5 分钟后，整条链路连同 google 一起超时）。
+    # 指数必须夹住：[Math]::Pow(2,31)=2147483648 已经超出 Int32，$badStreak 到 32 时
+    # [int] 转换抛 PSInvalidCastException，而 $ErrorActionPreference=Stop 直接把心跳打死
+    #（keepalive_crash.log 里 12-20 / 12-23 / 12-24 各一次）。封顶 8 倍。
+    $exp = [Math]::Min(3, [Math]::Max(0, $badStreak - 1))
+    $backoff = [int][Math]::Pow(2, $exp)
   }
 
   $shouldLog = ($round % $LogEveryRounds -eq 0) -or ($badStreak -eq 3) -or ($badStreak -eq 1 -and $round -le 2)
   if ($shouldLog) {
-    $msg = "round=$round ok=$ok/$total alive=$alive newconn=$winNewConn backoff=$backoff elapsed_ms=$([int]$sw.Elapsed.TotalMilliseconds)"
+    $msg = "round=$round bucket=$bucket ok=$ok/$total alive=$alive newconn=$winNewConn backoff=$backoff conc=$roundConc elapsed_ms=$([int]$sw.Elapsed.TotalMilliseconds)"
     $tag = if ($healthy) { '[OK]' } else { '[WARN]' }
     if (-not $healthy) { Write-Host "$tag $msg" }
     Write-Health "$tag $msg"

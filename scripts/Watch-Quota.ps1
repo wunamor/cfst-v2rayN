@@ -1,6 +1,8 @@
 ﻿param(
-  [switch]$Once,           # 只扫描一次就退出（调试用）
-  [switch]$Status          # 只打印当前状态，不进入循环
+  [switch]$Once,              # 只扫描一次就退出（调试用）
+  [switch]$Status,            # 只打印当前状态，不进入循环
+  [string]$SwitchBucket = '', # 人工切到指定桶（us / hk-a / hk-b / aliyun），带探针自证
+  [string]$Clear = ''         # 人工清掉台账记录（成员名，或 'all' 清空全部）
 )
 
 # ============================================================================
@@ -9,24 +11,36 @@
 # 背景：opencode 免费模型按源 IP 计量。一个桶（源 IP）用完后，换一个出口 IP
 # 可以继续免费用（不伪造客户端标识、不买 OpenCode Go）。
 # 四个桶（data\quota_active）：
-#   us     -> v2rayN mux 整包配置（本地 10808，CF 边缘 IP）
+#   us     -> v2rayN 的 10808。**只是端口别名**：出口由 v2rayN 当时跑的配置决定，
+#             必须确认内核 remarks=CFST-AUTO-mux 才是我们的美国源站（见身份闸门）
 #   hk-a   -> 香港机器 IPv4 #1（本地 xray 10818）
 #   hk-b   -> 香港机器 IPv4 #2（本地 xray 10828）
 #   aliyun -> 阿里云机器单一出口（本地 xray 10838）
 # 杭州节点已备案，跳过。
 #
-# 触发判据：opencode 日志里出现 "Free usage limit reached"（也兼容
-# AI.Error.QuotaExceeded）。只读日志尾部增量，启动时把偏移置到文件末尾，
-# 历史错误不会误触发。
+# 触发判据（两条，互不混淆）：
+#   * 额度：opencode 日志出现 "Free usage limit reached"（兼容 AI.Error.QuotaExceeded）。
+#     只读日志尾部增量，启动时把偏移置到文件末尾，历史错误不会误触发。
+#   * 链路：shim 写的 data\tunnel_fail 在 180s 内累计 3 次 → 先自愈（-Ensure）；
+#     重载仍不可达就换桶（[SWITCH-ROUTE]，2026-12-24 补，见 docs\bugs.md #22 ——
+#     原先只记 route 台账不换桶，us 坏了 6 小时没人接手）。
+#
+# 归因纪律（docs\bugs.md #22）：额度是按**出口 IP** 计的，桶名只是别名。
+#   * 出口身份说不清的桶（如 us 但内核不是 mux）→ 只记 route 30min，不记 8h quota
+#   * 直连腿（CGNAT/热点，IP 会变）→ 一律 route 短冷却，绝不 8h 锁死兜底路
+#   * 同一出口 IP 被多个桶共用 → 一并记账，省一次白跑的切换
 #
 # 动作链（只在 proxy_mode=proxy 时执行）：
-#   1. 按出口池优先级（us -> hk-a -> hk-b -> aliyun -> us）找下一个桶，写 data\quota_active
+#   1. 按出口池优先级（us -> hk-a -> hk-b -> aliyun -> us）找下一个**有身份**的桶，写 data\quota_active
 #   2. 若目标桶是本地 xray 桶：确保/重启本地额度桶隧道（scripts\Start-TunnelHK.ps1 -Ensure）
 #   3. 发 1 条 `opencode run` 最小请求自证（走 shim，自然走新桶）
-#   4. 探针失败 -> 回滚到上一个桶，记 [ABORT]，冷却 10 分钟；
+#   4. 探针失败 -> 回滚到一个同样有身份的桶（不是无脑回旧桶），记 [ABORT]，冷却；
 #   5. 无论成败，把 data\shim_recycle 序号 +1（10 分钟最多 3 次）：shim 会断开
 #      所有已建立连接，客户端重连后才会用上新的出口——老连接不会自己迁移。
 #      成功 -> 记 [SWITCH]，清空偏移到文件末尾（探针自身产生的日志不重复触发）
+#
+# 人工开关：-Status 看全景（含每桶身份判定）；-SwitchBucket <桶> 人工切桶并自证；
+# -Clear <成员|all> 清台账。三者都不抢守护的单实例，台账按 mtime 自动同步。
 #
 # 单实例：互斥量 Local\CFST-QuotaWatch，重复启动直接退出。
 # 日志：data\quota_watch.log（>2MB 轮转 .1）。
@@ -113,58 +127,77 @@ $script:PoolAgeSec = -1
 $BucketOrder = @()
 $BucketPorts = @{}
 $BucketOwner = @{}
+# 池里带的实测出口 IP（Gen-Sub 刷新时逐个隧道口问一次 cloudflare trace 白拿的）。
+# 额度是按**出口 IP** 计的，桶名只是别名：归因时要拿它把"桶"翻译成"谁的 IP"。
+$BucketEgress = @{}
 
 $poolStaleSec = 21600
 $pp = 0
 if ([int]::TryParse($env:CFST_POOL_STALE_SEC, [ref]$pp) -and $pp -ge 600) { $poolStaleSec = $pp }
 
-if (Test-Path $poolFile) {
-  try {
-    $pj = [System.IO.File]::ReadAllText($poolFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
-    $gen = [long]0
-    if ([long]::TryParse(('' + $pj.generation), [ref]$gen) -and $gen -gt 0) { $script:PoolGen = $gen }
-    # PS 5.1 的 ConvertTo-Json 对单元素数组会塌成对象，这里统一成数组再判
-    $members = @($pj.members)
-    if ($script:PoolGen -gt 0 -and $members.Count -gt 0) {
-      $script:PoolAgeSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $script:PoolGen
-      if ($script:PoolAgeSec -le $poolStaleSec) {
-        foreach ($m in ($members | Sort-Object { [int]$_.priority })) {
-          $id = ('' + $m.id).ToLower()
-          $pt = 0
-          if (-not [int]::TryParse(('' + $m.port), [ref]$pt) -or $pt -le 0) { continue }
-          if ($BucketOrder -notcontains $id) {
-            $BucketOrder += $id
-            $BucketPorts[$id] = $pt
-            $BucketOwner[$id] = ('' + $m.owner)
-          }
-        }
-      } else {
-        Write-Host ("[WARN] egress_pool.json 已 {0}s 未更新（阈值 {1}s），本轮退回 .env 推导" -f $script:PoolAgeSec, $poolStaleSec)
-      }
-    }
-  } catch {
-    Write-Host ("[WARN] 解析 egress_pool.json 失败（{0}），退回 .env 推导" -f $_.Exception.Message)
-  }
-}
+# 读池快照。**每轮都要重读**：额度守护一跑就是几天，而 data\egress_pool.json 是 Gen-Sub
+# 每 6 小时重写的。原先只在启动时读一次，守护里的 priority / 端口 / egress_ip 一整天都不再
+# 更新（2026-12-24 发现）—— 换血后的新出口、新加的桶都要等重启才生效，身份闸门拿到的也是
+# 昨天的出口。函数内的赋值必须带 $script: 前缀，否则只作用于局部作用域。
+function Load-EgressPool {
+  $script:PoolGen = 0
+  $script:PoolAgeSec = -1
+  $script:BucketOrder = @()
+  $script:BucketPorts = @{}
+  $script:BucketOwner = @{}
+  $script:BucketEgress = @{}
 
-# 兜底：池不可用时与旧版行为完全一致（绝不因为池缺失就罢工）
-if (-not $BucketOrder.Count) {
-  $BucketOrder = @('us')
-  $BucketPorts = @{ 'us' = Get-IntEnv 'CFST_TUNNEL_PORT' 10808 }
-  $BucketOwner = @{ 'us' = 'v2rayN' }
-  if ($HkEnabled) {
-    $BucketOrder += @('hk-a', 'hk-b')
-    $BucketPorts['hk-a'] = Get-IntEnv 'CFST_TUNNEL_PORT_HK_A' 10818
-    $BucketPorts['hk-b'] = Get-IntEnv 'CFST_TUNNEL_PORT_HK_B' 10828
-    $BucketOwner['hk-a'] = 'xray_hk'
-    $BucketOwner['hk-b'] = 'xray_hk'
+  if (Test-Path $poolFile) {
+    try {
+      $pj = [System.IO.File]::ReadAllText($poolFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+      $gen = [long]0
+      if ([long]::TryParse(('' + $pj.generation), [ref]$gen) -and $gen -gt 0) { $script:PoolGen = $gen }
+      # PS 5.1 的 ConvertTo-Json 对单元素数组会塌成对象，这里统一成数组再判
+      $members = @($pj.members)
+      if ($script:PoolGen -gt 0 -and $members.Count -gt 0) {
+        $script:PoolAgeSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $script:PoolGen
+        if ($script:PoolAgeSec -le $poolStaleSec) {
+          foreach ($m in ($members | Sort-Object { [int]$_.priority })) {
+            $id = ('' + $m.id).ToLower()
+            $pt = 0
+            if (-not [int]::TryParse(('' + $m.port), [ref]$pt) -or $pt -le 0) { continue }
+            if ($script:BucketOrder -notcontains $id) {
+              $script:BucketOrder += $id
+              $script:BucketPorts[$id] = $pt
+              $script:BucketOwner[$id] = ('' + $m.owner)
+              $eg = ('' + $m.egress_ip).Trim()
+              if ($eg) { $script:BucketEgress[$id] = $eg }
+            }
+          }
+        } else {
+          Write-Host ("[WARN] egress_pool.json 已 {0}s 未更新（阈值 {1}s），本轮退回 .env 推导" -f $script:PoolAgeSec, $poolStaleSec)
+        }
+      }
+    } catch {
+      Write-Host ("[WARN] 解析 egress_pool.json 失败（{0}），退回 .env 推导" -f $_.Exception.Message)
+    }
   }
-  if ($AliEnabled) {
-    $BucketOrder += 'aliyun'
-    $BucketPorts['aliyun'] = Get-IntEnv 'CFST_TUNNEL_PORT_ALIYUN' 10838
-    $BucketOwner['aliyun'] = 'xray_hk'
+
+  # 兜底：池不可用时与旧版行为完全一致（绝不因为池缺失就罢工）
+  if (-not $script:BucketOrder.Count) {
+    $script:BucketOrder = @('us')
+    $script:BucketPorts = @{ 'us' = Get-IntEnv 'CFST_TUNNEL_PORT' 10808 }
+    $script:BucketOwner = @{ 'us' = 'v2rayN' }
+    if ($HkEnabled) {
+      $script:BucketOrder += @('hk-a', 'hk-b')
+      $script:BucketPorts['hk-a'] = Get-IntEnv 'CFST_TUNNEL_PORT_HK_A' 10818
+      $script:BucketPorts['hk-b'] = Get-IntEnv 'CFST_TUNNEL_PORT_HK_B' 10828
+      $script:BucketOwner['hk-a'] = 'xray_hk'
+      $script:BucketOwner['hk-b'] = 'xray_hk'
+    }
+    if ($AliEnabled) {
+      $script:BucketOrder += 'aliyun'
+      $script:BucketPorts['aliyun'] = Get-IntEnv 'CFST_TUNNEL_PORT_ALIYUN' 10838
+      $script:BucketOwner['aliyun'] = 'xray_hk'
+    }
   }
 }
+Load-EgressPool
 
 # 人工排除名单（临时 override）。注意：**优先靠台账自动学习**，这个只在"明知某个出口没额度、
 # 又不想让它白跑一次探针"时手动用；正常情况下应当留空（2026-12-17 决定：不再写死 us）。
@@ -279,7 +312,28 @@ function Write-Ledger($st) {
   foreach ($k in @($st.samples.Keys | Sort-Object)) {
     foreach ($s in @($st.samples[$k] | Select-Object -Last 5)) { $lines += ('R|{0}|{1}' -f $k, $s) }
   }
-  try { [System.IO.File]::WriteAllText($ledgerFile, (($lines -join "`n") + "`n"), $utf8NoBom) } catch { }
+  try {
+    [System.IO.File]::WriteAllText($ledgerFile, (($lines -join "`n") + "`n"), $utf8NoBom)
+    # 记下"自己刚写的"时间戳：Sync-Ledger 只重读**别人**改过的文件，避免每次自写都重读一遍
+    try { $script:LedgerMtime = (Get-Item $ledgerFile).LastWriteTime } catch { }
+  } catch { }
+}
+
+# 台账可能被人工改过（`-Clear`、或运维直接编辑文件）。守护原先把台账锁在内存里，
+# 外部改动会在下一次写入时被整文件覆盖回去 —— 2026-12-24 排障时就是这么被吞掉的。
+# 现在每轮按 mtime 比对：只在文件真的被外部改过时重读，自写不会触发。
+function Sync-Ledger($Ledger) {
+  try {
+    if (-not (Test-Path $ledgerFile)) { return $false }
+    $mt = (Get-Item $ledgerFile).LastWriteTime
+    if ($script:LedgerMtime -and $mt -eq $script:LedgerMtime) { return $false }
+    $fresh = Read-Ledger
+    $Ledger.entries = $fresh.entries
+    $Ledger.samples = $fresh.samples
+    $script:LedgerMtime = $mt
+    Write-Log ("[LEDGER] 重读台账（外部改动）：成员 {0} 条" -f $Ledger.entries.Count)
+    return $true
+  } catch { return $false }
 }
 
 # 从恢复样本学"重置时刻"（本地小时，中位数）。样本不足 2 个返回 $null，退回阶梯。
@@ -348,6 +402,83 @@ function Clear-LedgerEntry($st, [string]$Member, [long]$Now, [switch]$Sample) {
   return $had
 }
 
+# 桶的出口 IP：池快照优先（Gen-Sub 刷新时实测，零成本），没有就现场问一次并记住。
+# 只在归因这一刻用，不参与选桶（现场问一次最坏 20s，逐个候选问会把一次切桶拖死）。
+function Get-KnownEgress([string]$Bucket) {
+  if ($BucketEgress.ContainsKey($Bucket)) { return [string]$BucketEgress[$Bucket] }
+  if ($script:EgressLive -and $script:EgressLive.ContainsKey($Bucket)) { return [string]$script:EgressLive[$Bucket] }
+  $ip = ''
+  try { $ip = Get-BucketEgress $Bucket } catch { }
+  if (-not $script:EgressLive) { $script:EgressLive = @{} }
+  $script:EgressLive[$Bucket] = $ip
+  return $ip
+}
+
+# ============================================================================
+# 记额度台账的唯一入口（2026-12-24，docs\bugs.md #22）
+# ============================================================================
+# 为什么不让调用方直接 Set-LedgerEntry 'quota'：quota 是 8h→4h→…→45min 的长冷却，
+# 归因错一次就是把好出口锁半天。2026-12-24 两次都是这么来的：
+#   * us      —— 10808 当时跑的不是 CFST-AUTO-mux，出口身份未知，却按桶名记了 16.1h；
+#   * direct-v4 —— 人已经在手机热点上（proxy_mode 还没跟上），429 来自热点 NAT，
+#                  那个 IP 重连就换，却按 8h 锁住了校园网唯一的兜底路 → [NO-EGRESS]。
+# 规则：
+#   1) 隧道桶先过身份闸门；身份不明只记 route（30min 复探），不记 quota。
+#   2) 直连腿一律 route 短冷却（CGNAT/热点的出口会变，复探成本只是多撞一次 429）。
+#   3) 能拿到出口 IP 就写进理由，并把**共用同一出口 IP 的其它桶**一并标记 ——
+#      额度是按 IP 计的，桶名只是别名。
+# ============================================================================
+function Set-QuotaLedger($st, [string]$Member, [string]$Reason, [long]$Now, [switch]$DirectLeg) {
+  if ($DirectLeg) {
+    $e = Set-LedgerEntry $st $Member 'route' "直连出口额度错误（只给短冷却）：$Reason" $Now
+    Write-Log ("[ATTR] {0} 按 route 记（直连出口会随重连更换，8h 阶梯只会把兜底路锁死）" -f $Member)
+    return $e
+  }
+  $idn = Test-BucketIdentity $Member
+  if (-not $idn.Ok) {
+    $e = Set-LedgerEntry $st $Member 'route' "额度错误但$($idn.Reason)" $Now
+    Write-Log ("[ATTR-SKIP] {0} 不记 quota 台账（会锁死其实还有额度的出口），改记 route {1}min：{2}" -f $Member, $RouteRetryMin, $idn.Reason)
+    return $e
+  }
+  $eg = Get-KnownEgress $Member
+  $text = $Reason
+  if ($eg) { $text = "$Reason，出口 $eg" }
+  $e = Set-LedgerEntry $st $Member 'quota' $text $Now
+  if ($eg) {
+    foreach ($peer in $BucketOrder) {
+      if ($peer -eq $Member) { continue }
+      $pe = Get-KnownEgress $peer
+      if (-not $pe) { continue }
+      if ($pe -eq $eg) {
+        Set-LedgerEntry $st $peer 'quota' "与 $Member 共用出口 $eg" $Now | Out-Null
+        Write-Log ("[LEDGER] {0} 与 {1} 共用出口 IP → 一并记 quota（额度按出口 IP 计，省一次白跑的切换）" -f $peer, $Member)
+      }
+    }
+  }
+  return $e
+}
+
+# 切换失败时"滚回哪个桶"。
+# 为什么不能无条件回 $prev：2026-12-24 19:05 那次 `[ABORT] 切到 hk-a 失败…已回滚到 us`，
+# 而 us 当时是个身份不明的 10808（内核跑的不是 CFST-AUTO-mux）——回滚等于把流量继续灌进
+# 未知出口，紧接着的额度错误又按桶名记到 us 头上。回滚目标必须和切换目标过同一道身份闸门。
+function Get-RollbackBucket([string]$Prev, $Ledger, [long]$Now, [string]$Exclude) {
+  $idn = Test-BucketIdentity $Prev
+  if ($idn.Ok) { return $Prev }
+  $alt = Get-NextBucket $Exclude @{ } $Ledger $Now
+  # Get-NextBucket 从 $Exclude 往后找，可能绕过更靠前的可用桶；这里只要"有身份"就行
+  if (-not $alt) {
+    $alt = @($BucketOrder | Where-Object { $_ -ne $Exclude -and $_ -ne $Prev -and (Test-BucketIdentity $_).Ok } |
+             Select-Object -First 1)
+  }
+  if ($alt) {
+    Write-Log ("[ROLLBACK] {0} 出口身份不明（{1}），改回滚到 {2}" -f $Prev, $idn.Reason, $alt)
+    return $alt
+  }
+  Write-Log ("[WARN] 没有有身份的桶可回滚，仍回 {0}（{1}）——请尽快把 v2rayN 切回 CFST-AUTO-mux" -f $Prev, $idn.Reason)
+  return $Prev
+}
+
 # 切换成功后，把"刚被判耗尽的旧桶"写进台账（2026-12-17 补）。
 # 为什么必须写：成功切换的分支原来只清目标桶的旧记录，从不写 $Prev —— 于是刚报 429 的旧桶
 # 在台账里仍是"健康"的：下一次换桶它还会被当成候选（按顺序轮回去），重启后这份知识也丢。
@@ -357,7 +488,7 @@ function Clear-LedgerEntry($st, [string]$Member, [long]$Now, [switch]$Sample) {
 # （tunnel=0 且 direct=0）的不可归因情况——宁可不记，也不能把好桶拉黑（docs\bugs.md #16/#17）。
 function Set-PrevBucketQuotaLedger($st, [string]$Member, $Pre, [long]$Now) {
   if (-not $Pre -or [int]$Pre.tunnel -le 0) { return $null }
-  return (Set-LedgerEntry $st $Member 'quota' ("归因确认：切换前窗口内经该桶隧道 {0} 条仍报额度耗尽" -f [int]$Pre.tunnel) $Now)
+  return (Set-QuotaLedger $st $Member ("归因确认：切换前窗口内经该桶隧道 {0} 条仍报额度耗尽" -f [int]$Pre.tunnel) $Now)
 }
 
 # 把 data\shim_recycle 的序号 +1，通知 shim 断开所有已建立连接（客户端会自动重连）。
@@ -413,20 +544,29 @@ function Test-LedgerBlocked($Ledger, [string]$Member, [long]$Now) {
 #   2) 本轮已探针失败的 $Skip
 #   3) CFST_QUOTA_SKIP_BUCKETS（人工 override，正常应留空）
 #   4) 台账里未过期的 quota / route 记录 —— 这才是"自动学习"的部分，取代过去手工写死 us
+#   5) **出口身份不明的桶**（见 Test-BucketIdentity）—— 切过去等于把流量灌进一个不知道是谁
+#      的出口，烧完还归因不到人（2026-12-24 的 us 就是这么被连坐 16h 的）
 # 没有候选时返回 $null，调用方进长冷却等额度刷新。
-# **防死锁**：若候选只是被台账挡住，第二轮忽略台账重试。台账的 until 只是估计值
-# （没有任何官方重置时刻可读），估错时绝不能让守护陷入"无处可切"的静默停摆。
+# **防死锁**：若候选只是被台账挡住，第二轮忽略台账重试；如果连身份都不明，第三轮才放行
+# （宁可切到一个身份不明的出口也别"无处可切"静默停摆），且必须打警告。
 function Get-NextBucket([string]$Current, [hashtable]$Skip, $Ledger, [long]$Now) {
   $idx = [Array]::IndexOf($BucketOrder, $Current)
   if ($idx -lt 0) { $idx = -1 }
-  for ($pass = 1; $pass -le 2; $pass++) {
+  for ($pass = 1; $pass -le 3; $pass++) {
     for ($i = 1; $i -le $BucketOrder.Count; $i++) {
       $cand = $BucketOrder[($idx + $i) % $BucketOrder.Count]
       if ($cand -eq $Current) { continue }
       if ($SkipBuckets -contains $cand) { continue }
       if ($Skip -and $Skip.ContainsKey($cand)) { continue }
-      if ((Test-LedgerBlocked $Ledger $cand $Now) -and $pass -eq 1) { continue }
-      if ($pass -eq 2) {
+      if ($pass -le 2 -and (Test-LedgerBlocked $Ledger $cand $Now)) { continue }
+      $idn = Test-BucketIdentity $cand
+      if (-not $idn.Ok) {
+        if ($pass -lt 3) {
+          Write-Log ("[IDENT] 候选 {0} 出口身份不明，跳过：{1}" -f $cand, $idn.Reason)
+          continue
+        }
+        Write-Log ("[WARN] 所有候选出口身份都不明，退回 {0}（{1}）——额度可能记在别人头上，请尽快把 v2rayN 切回 CFST-AUTO-mux" -f $cand, $idn.Reason)
+      } elseif ($pass -eq 2) {
         Write-Log ("[WARN] 候选桶都在台账里，忽略台账重试 {0}（台账的 until 只是估计值）" -f $cand)
       }
       return $cand
@@ -461,6 +601,75 @@ function Test-PortListening([int]$Port) {
   if (-not $Port) { return $false }
   try { return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) }
   catch { return $false }
+}
+
+# ============================================================================
+# 桶身份闸门（2026-12-24 新增，docs\bugs.md #22）
+# ============================================================================
+# `us` 只是"v2rayN 的 10808 端口"的别名，它**不等于**我们的美国源站：10808 的出口由
+# v2rayN 当时跑的配置决定。2026-12-24 就是这样：12:48:48 复探把 quota_active 切到 us，
+# 12:48:57 心跳守卫当场判定"当前配置不是 mux"，之后 6.5 小时 opencode 流量一直被灌进
+# 一个身份不明的 10808；19:04 的 3 条额度错误按**桶名**记到 us 头上 → 冷却 16.1h，
+# 而真正耗尽的是你当时手选的别的节点。
+# 判据（与心跳守卫同源，都读内核实际在跑的东西，不看台账不看 mtime）：
+#   1) us      → binConfigs\config.json 的 remarks 必须是 CFST-AUTO-mux，且节点是 IPv4
+#                （即我们那份整包配置）。不满足 = 出口身份不明。
+#   2) xray 桶 → 配置由 Gen-Sub 自己生成，身份天然明确；但仍要求"出口 IP 问得出来"
+#                （池里带 或 现场探一次），否则额度该记在谁头上无从得知。
+# 身份不明时的纪律：**不把它当切换目标、不把额度错误按桶名拉黑**，只给 30min 短冷却，
+# 宁可复探勤一点，也不要凭一次不可归因的 429 把好出口锁半天。
+# ============================================================================
+$script:UsKernelPath = $env:CFST_V2RAYN_CONFIG
+if ([string]::IsNullOrWhiteSpace($script:UsKernelPath)) {
+  $dbPath = $env:CFST_V2RAYN_DB
+  if (-not [string]::IsNullOrWhiteSpace($dbPath)) {
+    # <root>\guiConfigs\guiNDB.db -> <root>\binConfigs\config.json
+    $script:UsKernelPath = Join-Path (Split-Path (Split-Path $dbPath -Parent) -Parent) 'binConfigs\config.json'
+  }
+}
+$script:IdentityCache = @{}   # bucket -> @{ at=datetime; ok=bool; reason=string }
+
+function Get-UsKernelRemarks {
+  # 返回 @(remarks, 节点数)。读不到 / 解析失败返回 @('', -1)，调用方按"不确定"处理。
+  try {
+    if ([string]::IsNullOrWhiteSpace($script:UsKernelPath) -or -not (Test-Path $script:UsKernelPath)) { return @('', -1) }
+    $raw = [System.IO.File]::ReadAllText($script:UsKernelPath, [Text.Encoding]::UTF8)
+    $rem = ''
+    $m = [regex]::Match($raw, '"remarks"\s*:\s*"([^"]*)"')
+    if ($m.Success) { $rem = $m.Groups[1].Value }
+    $n = ([regex]::Matches($raw, '"address"\s*:\s*"\d{1,3}(\.\d{1,3}){3}"')).Count
+    return @($rem, $n)
+  } catch { return @('', -1) }
+}
+
+function Test-BucketIdentity([string]$Bucket, [switch]$Force) {
+  # 返回 @{ Ok=bool; Reason=string }。60 秒缓存：主循环 30s 一轮，切桶判定里可能连问几次。
+  $b = ('' + $Bucket).ToLower()
+  $now = Get-Date
+  if (-not $Force -and $script:IdentityCache.ContainsKey($b)) {
+    $c = $script:IdentityCache[$b]
+    if (($now - $c.at).TotalSeconds -lt 60) { return $c }
+  }
+  $r = @{ Ok = $true; Reason = ''; at = $now }
+  if ($b -eq 'us') {
+    $k = Get-UsKernelRemarks
+    if ([int]$k[1] -lt 0) {
+      # 读不到内核配置：不下"身份不明"的结论（宁可照旧跑），只是别拿它当强证据
+      $r.Ok = $true; $r.Reason = '读不到 binConfigs，按旧行为放行'
+    } elseif ($k[0] -ne 'CFST-AUTO-mux') {
+      $r.Ok = $false
+      $r.Reason = ("v2rayN 内核跑的是 '{0}'（不是 CFST-AUTO-mux），10808 的出口身份不明" -f $(if ($k[0]) { $k[0] } else { '无 remarks' }))
+    } elseif ([int]$k[1] -lt 1) {
+      $r.Ok = $false; $r.Reason = 'CFST-AUTO-mux 里一个节点都没有'
+    } else {
+      $r.Ok = $true; $r.Reason = ("内核=CFST-AUTO-mux（{0} 个 IPv4 节点）" -f [int]$k[1])
+    }
+  } else {
+    # xray 桶：配置是我们自己生成的，身份明确；出口 IP 留给归因那一步再实测。
+    $r.Ok = $true; $r.Reason = '本地 xray 配置自带身份'
+  }
+  $script:IdentityCache[$b] = $r
+  return $r
 }
 
 # 该桶的出口 IP 是谁。直接 curl 走那个隧道口问 cloudflare，不依赖心跳、也不依赖
@@ -700,7 +909,10 @@ if ($Status) {
   Write-Host ("池来源   : {0}" -f $(if ($script:PoolGen -gt 0) { "egress_pool.json gen=$($script:PoolGen)（$($script:PoolAgeSec)s 前）" } else { '（池不可用，退回 .env 推导）' }))
   Write-Host ("轮换顺序 : {0}" -f ($BucketOrder -join ' -> '))
   foreach ($b in $BucketOrder) {
-    Write-Host ("   {0,-6} port={1,-6} owner={2}" -f $b, $BucketPorts[$b], $BucketOwner[$b])
+    $idn = Test-BucketIdentity $b
+    $mark = if ($idn.Ok) { '身份OK ' } else { '身份不明' }
+    Write-Host ("   {0,-6} port={1,-6} owner={2,-8} {3} 出口={4}  {5}" -f `
+        $b, $BucketPorts[$b], $BucketOwner[$b], $mark, $(if ($BucketEgress[$b]) { $BucketEgress[$b] } else { '(池内未测)' }), $idn.Reason)
   }
   Write-Host ("人工跳过 : {0}" -f $(if ($SkipBuckets.Count) { $SkipBuckets -join ', ' } else { '(无；正常情况下留空，由台账自动学习)' }))
   Write-Host ("退避阶梯 : {0} -> 地板 {1}min（route 固定 {2}min）" -f (($LadderHours | ForEach-Object { "${_}h" }) -join ' -> '), $LadderFloorMin, $RouteRetryMin)
@@ -736,6 +948,60 @@ if ($Status) {
   exit 0
 }
 
+# ---- 人工干预（2026-12-24 新增）----
+# 排障时不该直接手改 data\quota_active / data\egress_ledger：改错了不留日志、也不自证。
+# 这两个开关与自动路径共用同一批函数（同一道身份闸门、同一条回收链路），差别只是"由人触发"。
+# 都不抢单实例互斥：守护在跑时也允许干预，改完靠台账 mtime 同步生效（见 Sync-Ledger）。
+if ($Clear) {
+  $led = Read-Ledger
+  $target = $Clear.Trim().ToLower()
+  $names = @($target)
+  if ($target -eq 'all') { $names = @($led.entries.Keys) }
+  $cleared = @()
+  foreach ($n in $names) {
+    if ($led.entries.ContainsKey($n)) {
+      Clear-LedgerEntry $led $n ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) | Out-Null
+      $cleared += $n
+      Write-Host ("[CLEAR] 已清掉 {0} 的台账记录" -f $n)
+      Write-Log ("[CLEAR] 人工清台账：{0}" -f $n)
+    } else {
+      Write-Host ("[CLEAR] {0} 不在台账里（无操作）" -f $n)
+    }
+  }
+  # 只有真清掉了东西才发回收：回收会断开所有已建立连接，白做一次等于打扰用户正在跑的回答
+  if ($cleared.Count) {
+    Invoke-ShimRecycle "人工清台账 $($cleared -join ',')" | Out-Null
+    Write-Host ("[CLEAR] 已发回收序号，让老连接重读台账（清掉 {0} 条）" -f $cleared.Count)
+  } else {
+    Write-Host '[CLEAR] 没有匹配的记录，未发回收序号'
+  }
+  Write-Host '[CLEAR] 守护在跑的话会在下一轮按 mtime 重读台账，不必重启'
+  exit 0
+}
+
+if ($SwitchBucket) {
+  $b = $SwitchBucket.Trim().ToLower()
+  if ($BucketOrder -notcontains $b) {
+    Write-Host ("[FAIL] 未知桶 '{0}'，可选：{1}" -f $b, ($BucketOrder -join ' / '))
+    exit 1
+  }
+  $idn = Test-BucketIdentity $b
+  if (-not $idn.Ok) { Write-Host ("[WARN] 该桶出口身份不明：{0}" -f $idn.Reason) }
+  $port = [int]$BucketPorts[$b]
+  if ($b -ne 'us') { Ensure-HkTunnel $b | Out-Null }
+  if (-not (Test-PortListening $port)) {
+    Write-Host ("[FAIL] 桶 {0} 的隧道口 {1} 没在监听（Ensure 之后仍没起）" -f $b, $port)
+    exit 1
+  }
+  $eg = Get-BucketEgress $b
+  Set-ActiveBucket $b
+  Write-Host ("[SWITCH] data\quota_active = {0}  出口={1}  隧道口={2}" -f $b, $(if ($eg) { $eg } else { '(取不到)' }), $port)
+  Write-Log ("[MANUAL] 人工切桶 -> {0}（出口 {1}，身份={2}）" -f $b, $(if ($eg) { $eg } else { '?' }), $(if ($idn.Ok) { 'ok' } else { $idn.Reason }))
+  Invoke-ShimRecycle "人工切桶到 $b" | Out-Null
+  Write-Host '[SWITCH] 心跳下一轮会跟上新桶并重写 tunnel_health；随后核对 data\shim_proxy.log 的 [proxy] bucket='
+  exit 0
+}
+
 # ---- 功能开关 ----
 if ($env:CFST_QUOTA_WATCH -eq '0') {
   Write-Host '[OK] CFST_QUOTA_WATCH=0，额度守护未启用'
@@ -765,6 +1031,7 @@ $lastAbortAt = [datetime]::MinValue
 $failedBuckets = @{}
 # 持久台账（跨重启有效）：哪个出口在什么时候被判定 quota（额度耗尽）/ route（链路不可达）
 $ledger = Read-Ledger
+try { $script:LedgerMtime = (Get-Item $ledgerFile).LastWriteTime } catch { $script:LedgerMtime = $null }
 $lastBucketObserved = Get-ActiveBucket
 $anchorText = @{}
 foreach ($k in @($ledger.samples.Keys)) { $anchorText[$k] = Get-ResetAnchorHour $ledger $k }
@@ -922,6 +1189,44 @@ function Invoke-TunnelHeal([string]$Member, $Ledger, [long]$Now) {
   return $false
 }
 
+# 当前桶的隧道确认死了（重载无效、已记 route）→ 主动换到下一个还能用的桶。
+# 为什么必须做（2026-12-24，docs\bugs.md #22）：原先这里只写 route 台账，**不换桶**——
+# 守护只在"额度错误"时才动作。实测 us 从 12:51 起连续三次被判隧道不可达，6 小时没有出路，
+# shim 反复 [NO-EGRESS]（隧道坏 + 直连被台账锁死），直到 19:04 真报额度错误才切走。
+# 与额度切换的差别：**不发 quota 探针**（这是链路问题不是额度问题，探针要烧一次模型请求），
+# 自证改成三条硬判据：目标桶身份有闸门 + 隧道口在监听 + 出口 IP 问得出来。
+# 节流：两次"隧道死亡回退"至少隔 300s，避免全网抖动时在几个桶之间来回踢（每次都要重付握手）。
+$script:lastRouteSwitch = [datetime]::MinValue
+function Invoke-SwitchAfterDeadTunnel([string]$Dead, $Ledger, [long]$Now) {
+  if (-not (Test-TunnelInUse)) { return $false }   # 直连模式下隧道本来就没在用，不该换
+  if ((Get-Date) - $script:lastRouteSwitch -lt [timespan]::FromSeconds(300)) { return $false }
+  $next = Get-NextBucket $Dead $script:failedBuckets $Ledger $Now
+  if (-not $next) {
+    Write-Log ("[ROUTE] 当前桶 {0} 隧道已死，但没有其它可用桶 → 保持不动，等 route 复探" -f $Dead)
+    return $false
+  }
+  if ($next -ne 'us') { Ensure-HkTunnel $next | Out-Null }
+  $port = [int]$BucketPorts[$next]
+  if (-not (Test-PortListening $port)) {
+    Write-Log ("[ROUTE] 候选 {0} 隧道口 {1} 仍没监听 → 不切，记 route 后复探" -f $next, $port)
+    Set-LedgerEntry $Ledger $next 'route' '隧道死亡回退时端口未监听' $Now | Out-Null
+    return $false
+  }
+  $eg = Get-BucketEgress $next
+  if (-not $eg) {
+    # 出口问不出来就把桶设成当前值，等于再制造一个"身份不明的 us"——不如不动
+    Write-Log ("[ROUTE] 候选 {0} 取不到出口 IP → 不切（避免又造一个说不清出口的当前桶）" -f $next)
+    return $false
+  }
+  Set-ActiveBucket $next
+  $script:lastBucketObserved = $next
+  $script:lastSwitchAt = Get-Date
+  $script:lastRouteSwitch = Get-Date
+  Write-Log ("[SWITCH-ROUTE] 隧道死亡自救：{0} -> {1}（出口 {2}，隧道口 {3}）。额度未判定，若随后仍报额度错误由额度路径接管" -f $Dead, $next, $eg, $port)
+  Invoke-ShimRecycle "隧道死亡已切到 $next" | Out-Null
+  return $true
+}
+
 # 消费 shim 写的隧道失效信号，把"路断了"尽早变成 route 判定，而不是等用户看到额度文案。
 # 关键纪律：**这里绝不记 quota**。能拿到额度文案说明请求确实到达了网关（实测 -4 直连
 # opencode.ai = 200/2.05s），那是"那个出口没额度"，与隧道无关——把两类混起来正是
@@ -952,13 +1257,28 @@ function Update-FromTunnelFail {
       if ($ledger.entries.ContainsKey($b) -and ('' + $ledger.entries[$b].kind) -eq 'route' -and
           [long]$ledger.entries[$b].until -gt $now) { continue }
       Write-Log ("[TRIGGER] 隧道不可达（非额度）：{0} 在 {1}s 窗口内失效 {2} 次 → 先自愈再判定" -f $b, $TunnelFailWindowSec, $count[$b])
-      Invoke-TunnelHeal $b $ledger $now | Out-Null
+      $healed = Invoke-TunnelHeal $b $ledger $now
+      if (-not $healed) { Invoke-SwitchAfterDeadTunnel $b $ledger $now | Out-Null }
     }
   } catch { }
 }
 
 try {
   while ($true) {
+    # 人工干预（-Clear / 直接编辑台账文件）先落地，再做本轮判定
+    Sync-Ledger $ledger | Out-Null
+    # 出口池按 mtime 重读（Gen-Sub 每 6h 重写一次）：换血后的成员/端口/实测出口必须跟上来，
+    # 否则守护拿着昨天那份清单判定"这个桶身份不明"，本身就违反了铁律 9。
+    try {
+      if (Test-Path $poolFile) {
+        $pmt = (Get-Item $poolFile).LastWriteTime
+        if (-not $script:PoolMtime -or $pmt -ne $script:PoolMtime) {
+          $script:PoolMtime = $pmt
+          Load-EgressPool
+          Write-Log ("[POOL] 重读出口池：gen={0} 成员={1}" -f $script:PoolGen, ($BucketOrder -join '>'))
+        }
+      }
+    } catch { }
     $delta = Read-LogDelta -Path $OpenCodeLog -Offset $offset -Pending $pending
     $offset = $delta.Offset
     $pending = $delta.Pending
@@ -995,7 +1315,10 @@ try {
           $members = @($pre.members)
           if (-not $members.Count) { $members = @('direct-v4') }
           foreach ($mm in $members) {
-            Set-LedgerEntry $ledger $mm 'quota' "窗口内 $($pre.direct) 条额度错误来自直连出口" $nowEpoch | Out-Null
+            # -DirectLeg：直连出口是 CGNAT/热点，IP 会变，只给 route 短冷却（30min）。
+            # 2026-12-24 19:20 就是这条按 8h 阶梯锁住了 direct-v4，15 分钟后人回到校园网，
+            # 隧道又刚好被判坏 → shim 只剩 [NO-EGRESS]，表现成"余额已用完"。
+            Set-QuotaLedger $ledger $mm "窗口内 $($pre.direct) 条额度错误来自直连出口" $nowEpoch -DirectLeg | Out-Null
           }
           Write-Log ("[ATTR] 额度错误来自直连出口({0})：经隧道 0 条 / 走直连 {1} 条 → 记直连台账，不动隧道桶 {2}" -f ($members -join ','), $pre.direct, $prev)
           if ($pre.refused -gt 0) {
@@ -1099,23 +1422,26 @@ try {
               # 这个 429 是直连出口的，**不能判目标桶额度死亡**，否则好桶会被永久拉黑
               # （docs\bugs.md #16/#17 的核心教训）。也不记 route —— 隧道口在监听、探针只是
               # 没走成隧道，多数是 shim 那侧的瞬时判定，记台账会把它锁 30 分钟，反而更糟。
-              Set-ActiveBucket $prev
-              $lastBucketObserved = $prev
+              $rb = Get-RollbackBucket $prev $ledger $nowEpoch $next
+              Set-ActiveBucket $rb
+              $lastBucketObserved = $rb
               $lastAbortAt = Get-Date
-              Write-Log ("[WARN] 切到 {0} 失败但不可归因（探针没走成隧道），不拉黑该桶、不记台账，回滚到 {1}，冷却 {2}s" -f $next, $prev, (Get-AbortCooldown))
-              $recycleReason = "不可归因的额度错误，回滚到 $prev"
+              Write-Log ("[WARN] 切到 {0} 失败但不可归因（探针没走成隧道），不拉黑该桶、不记台账，回滚到 {1}，冷却 {2}s" -f $next, $rb, (Get-AbortCooldown))
+              $recycleReason = "不可归因的额度错误，回滚到 $rb"
             } else {
               # 可归因的额度错误（确实经该桶隧道出去仍报额度）→ 记 quota 台账，按阶梯退避复探。
               # 这一步是把原来"只存在内存里、重启即忘"的失败知识持久化（docs\bugs.md #17）。
-              Set-ActiveBucket $prev
-              $lastBucketObserved = $prev
+              # 但**先过身份闸门**（Set-QuotaLedger）：出口说不清的桶只给 30min 短冷却。
+              $rb = Get-RollbackBucket $prev $ledger $nowEpoch $next
+              Set-ActiveBucket $rb
+              $lastBucketObserved = $rb
               $failedBuckets[$next] = Get-Date
               $lastAbortAt = Get-Date
-              $entry = Set-LedgerEntry $ledger $next 'quota' '探针经隧道仍报额度耗尽' $nowEpoch
+              $entry = Set-QuotaLedger $ledger $next '探针经隧道仍报额度耗尽' $nowEpoch
               $waitMin = [int](( [long]$entry.until - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) / 60)
-              Write-Log ("[ABORT] 切到 {0} 失败（{1}），已回滚到 {2}，冷却 {3}s；记 quota 台账 step={4}，{5}min 后复探" -f `
-                $next, $probe.Reason, $prev, (Get-AbortCooldown), $entry.step, $waitMin)
-              $recycleReason = "切桶失败已回滚到 $prev，换个出口重连"
+              Write-Log ("[ABORT] 切到 {0} 失败（{1}），已回滚到 {2}，冷却 {3}s；记 {4} 台账 step={5}，{6}min 后复探" -f `
+                $next, $probe.Reason, $rb, (Get-AbortCooldown), $entry.kind, $entry.step, $waitMin)
+              $recycleReason = "切桶失败已回滚到 $rb，换个出口重连"
             }
           }
         }

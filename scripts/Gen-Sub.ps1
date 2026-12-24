@@ -551,6 +551,28 @@ try {
     return $res
   }
 
+  # us 桶的"事实"采集（2026-12-24，docs\bugs.md #22）：10808 的出口由 v2rayN **当时跑的配置**
+  # 决定，池里必须把这份证据留下来 —— 今天事后排查时完全无从判断"那 6 小时的 us 究竟是谁"。
+  # 这里只记事实、不做判定：合格与否统一由 scripts\Watch-Quota.ps1 的 Test-BucketIdentity 判。
+  # 判据写两处迟早给出两个答案（docs\bugs.md #17 就是这么来的）。
+  function Get-V2rayNKernelFacts {
+    $f = @{ remarks = ''; nodes = -1 }
+    try {
+      $cfgPath = $env:CFST_V2RAYN_CONFIG
+      if ([string]::IsNullOrWhiteSpace($cfgPath) -and -not [string]::IsNullOrWhiteSpace($v2rayNDb) -and (Test-Path $v2rayNDb)) {
+        # <root>\guiConfigs\guiNDB.db -> <root>\binConfigs\config.json
+        $cfgPath = Join-Path (Split-Path (Split-Path $v2rayNDb -Parent) -Parent) 'binConfigs\config.json'
+      }
+      if ([string]::IsNullOrWhiteSpace($cfgPath) -or -not (Test-Path $cfgPath)) { return $f }
+      $raw = [System.IO.File]::ReadAllText($cfgPath, [Text.Encoding]::UTF8)
+      $m = [regex]::Match($raw, '"remarks"\s*:\s*"([^"]*)"')
+      if ($m.Success) { $f.remarks = $m.Groups[1].Value }
+      # 只数 IPv4 节点：我们那份整包配置的 30 个节点地址就是 CF 边缘 IPv4
+      $f.nodes = ([regex]::Matches($raw, '"address"\s*:\s*"\d{1,3}(\.\d{1,3}){3}"')).Count
+    } catch { }
+    return $f
+  }
+
   # 成员定义：id / 隧道口 / 谁在跑这个隧道 / 它的配置文件（供漂移检测）/ 优先级。
   # us 桶由 v2rayN 自身托管（内核重载靠提权任务 CFST-Reload-Core），
   # hk-a/hk-b 由 data\xray_hk_config.json + 独立 xray 实例托管（靠 Start-TunnelHK -Ensure）。
@@ -559,6 +581,7 @@ try {
   if (-not [int]::TryParse($env:CFST_TUNNEL_PORT, [ref]$usPort)) { $usPort = 10808 }
   if ($usPort -le 0) { $usPort = 10808 }
   $usEgress = Get-PoolEgress $usPort
+  $usFacts = Get-V2rayNKernelFacts
   $poolMembers += [pscustomobject]@{
     id        = [string]'us'
     priority  = 10
@@ -569,6 +592,10 @@ try {
     egress_ip = [string]$usEgress.ip
     colo      = [string]$usEgress.colo
     probe_err = [string]$usEgress.err
+    # 事实字段（判定见 Watch-Quota 的 Test-BucketIdentity）：remarks 不是 CFST-AUTO-mux
+    # 就说明此刻 10808 根本不是我们的美国源站
+    kernel_remarks = [string]$usFacts.remarks
+    kernel_nodes   = [int]$usFacts.nodes
   }
   if ($hkOn) {
     # 用 $hkOn 而不是只看 CFST_TUNNEL_HK：缺 HK 域名/path 时上面已把 $hkOn 置 false，

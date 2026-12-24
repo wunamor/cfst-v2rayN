@@ -209,6 +209,15 @@ DOWNSTREAM_TIMEOUT = 15  # seconds to establish the downstream socket, per path
 # Tunnel-health gate. Keep-Mux-Alive.ps1 rewrites data/tunnel_health every round
 # with '<epoch> <ok> <total> <alive> <running|paused>'.
 HEALTH_MIN_RATE   = _env_float('CFST_TUNNEL_HEALTH_MIN_RATE', 0.8)
+# 迟滞门控（2026-12-24，docs/bugs.md #22）。单阈值 0.8 在"软封锁边缘"会来回抖：实测
+# 同一分钟里 ok=22/30(73%) 判坏 → 新连接被送去直连，下一份 ok=24/30(80%) 又判好 → 送回
+# 隧道。而直连腿往往正是额度已经耗尽的那条 —— 抖动本身就会造出 [NO-EGRESS]，还会让
+# Watch-Quota 把额度错误归因到直连（记台账），最后变成"隧道判坏 + 直连被锁"的死锁。
+# 所以降级要同时满足两条：成功率 <= CFST_TUNNEL_HEALTH_BAD_RATE（默认 0.6，明显差才算坏），
+# 且连续 CFST_TUNNEL_HEALTH_BAD_STREAK（默认 2）份**不同 epoch** 的坏快照。
+# 恢复仍要求 >= CFST_TUNNEL_HEALTH_MIN_RATE(0.8)；两者之间的中间带维持原判，不动作。
+HEALTH_BAD_RATE   = min(max(_env_float('CFST_TUNNEL_HEALTH_BAD_RATE', 0.6), 0.0), 1.0)
+HEALTH_BAD_STREAK = max(1, _env_int('CFST_TUNNEL_HEALTH_BAD_STREAK', 2))
 HEALTH_MAX_AGE    = _env_int('CFST_TUNNEL_HEALTH_MAX_AGE', 60)
 # Fail-closed window (2026-12-11). A snapshot that is missing, belongs to another
 # bucket, is paused, or is older than this many MINUTES is treated as "unknown"
@@ -822,25 +831,58 @@ def _valid_health_snapshot(bucket: str):
     return health, None
 
 
+# 门控迟滞状态（单线程事件循环，普通 dict 即可，与 _bucket_fails 同一取向）
+_gate_state = {}      # bucket -> 'good' | 'bad'：上一次的判定，中间带沿用它
+_gate_bad_run = {}    # bucket -> [快照身份键, 连续坏快照份数]
+
+
+def _gate_note_bad(bucket: str, key) -> int:
+    """
+    累计"明确坏"的快照份数。同一份快照被多条连接重复读到只算一次。
+
+    身份键用 (epoch, ok, total, mtime) 而不是只用 epoch：心跳每轮都重写文件，
+    两轮内容相同但 mtime 不同 —— 那是**两次独立测量**，必须各算一份，否则
+    "连续 2 份坏快照"会被同秒写入的 epoch 撞掉，门控永远不降级。
+    与 health_reaper 的 _health_snapshot_key 同一取向（docs/bugs.md #20）。
+    """
+    prev = _gate_bad_run.get(bucket)
+    if prev and prev[0] == key:
+        return prev[1]
+    n = (prev[1] if prev else 0) + 1
+    _gate_bad_run[bucket] = [key, n]
+    return n
+
+
 def snapshot_health_verdict(bucket: str):
     """
     只看 data/tunnel_health 快照判断该桶好坏（不看 _probe_ok_until 探测信任）。
 
-    这是**新建连接的门控**判据（阈值 HEALTH_MIN_RATE=0.8）。
+    这是**新建连接的门控**判据，2026-12-24 起带迟滞（见 HEALTH_BAD_RATE 注释）：
+      好  : rate >= HEALTH_MIN_RATE(0.8) → 立即恢复并清零坏计数
+      坏  : rate <= HEALTH_BAD_RATE(0.6) 且连续 HEALTH_BAD_STREAK 份不同快照
+      中间带：维持上一次判定（不来回切，免得把额度错误喂给直连腿）
     Returns (level, reason)，level 取值与 tunnel_health_usable 一致：
       'good'    快照新鲜、桶匹配、心跳在跑且成功率达标
-      'bad'     快照明确测出这个桶不干活（ok=0 或成功率低于阈值）
+      'bad'     快照明确测出这个桶不干活（全失败或连续多份低于降级阈值）
       'unknown' 无快照 / 桶不符 / 心跳暂停 / 过期 / 无样本
     """
     health, why = _valid_health_snapshot(bucket)
     if why:
         return 'unknown', why
     rate = health['ok'] / health['total']
-    if health['ok'] <= 0:
-        return 'bad', f"ok=0/{health['total']} 全失败"
-    if rate < HEALTH_MIN_RATE:
-        return 'bad', f"ok={health['ok']}/{health['total']} ({rate:.0%})"
-    return 'good', f"ok={health['ok']}/{health['total']} ({rate:.0%})"
+    reason = f"ok={health['ok']}/{health['total']} ({rate:.0%})"
+    prev = _gate_state.get(bucket, 'good')
+    if rate >= HEALTH_MIN_RATE:
+        _gate_bad_run.pop(bucket, None)
+        _gate_state[bucket] = 'good'
+        return 'good', reason
+    if rate > HEALTH_BAD_RATE:
+        return prev, f"{reason} 迟滞带内，维持 {prev}"
+    streak = _gate_note_bad(bucket, (health['epoch'], health['ok'], health['total'], health['mtime']))
+    if prev == 'bad' or streak >= HEALTH_BAD_STREAK:
+        _gate_state[bucket] = 'bad'
+        return 'bad', f"{reason} 连续 {streak} 份坏快照"
+    return prev, f"{reason} 坏快照 {streak}/{HEALTH_BAD_STREAK}，暂不降级"
 
 
 def snapshot_reap_verdict(bucket: str):
@@ -1938,6 +1980,10 @@ async def recycle_watcher():
         if cur == last:
             continue
         last = cur
+        # 门控迟滞随回收一起作废：Watch-Quota 动过出口（切桶/清台账/隧道重载）之后，
+        # 上一轮的"坏"判定已经不代表现在这个桶，继续沿用会把新出口一棍子打死。
+        _gate_state.clear()
+        _gate_bad_run.clear()
         pairs = list(_active_pairs.items())
         write_log(f'[RECYCLE] 序号 {cur or "(empty)"} 变化，关闭 {len(pairs)} 条已建立连接')
         for client_w, upstream_w in pairs:

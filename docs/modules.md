@@ -69,6 +69,9 @@
   - **主入口 10808 必须写 `mixed` 而不是 `socks`**（2026-11-07 定案）：v2rayN 自己生成的 inbound 全是 mixed（源码 `ServiceLib/Services/CoreConfig/V2ray/V2rayInboundService.cs`：`inbound.protocol = nameof(EInboundProtocol.mixed)`，端口 = `LocalPort + (int)protocol`，socks=+0 / socks2=+1 / socks3=+2）。我们这份整包配置覆盖了它的 inbounds，若写 `socks` 就变成"只有 mux 配置不认 HTTP"，opencode 一换到普通节点就废；写 `mixed` 后选 mux 和选普通节点都用 `127.0.0.1:10808`，一个端口通吃。
 - **额度桶 xray 配置**（`CFST_TUNNEL_HK` / `CFST_TUNNEL_ALIYUN` 控制，缺配置只 `[WARN]` 跳过）：`data\xray_hk_config.json` 同时生成 hk-a（`HK-A-` × 30 个 CF 边缘 IP）、hk-b（`HK-B-` × 30）与 aliyun（`ALIYUN-` 单出口直连 443），每个入口各有 mixed inbound、独立 balancer 和分流规则副本；aliyun 的 UUID 取 `CFST_ALIYUN_UUID`（留空回退 `CFST_VMESS_UUID`），地址取 `CFST_ALIYUN_ADDR`。`egress_pool.json` 同步注册 4 个成员（`us` 10 / `hk-a` 20 / `hk-b` 30 / `aliyun` 40）。
 - **出口池快照 `data\egress_pool.json`（2026-12-17 新增）**：每次刷新产出，带单调递增的 `generation`（取刷新时刻 epoch 秒）。每个成员记 `id / priority / port / owner / config / edge_count / egress_ip / colo`，其中 egress 与机房码由"走那个隧道口问一次 cloudflare trace"白拿（实测 `us=LAX / hk-a=HKG / hk-b=HKG / aliyun=SJC`，零凭据、零额度成本）。另记 `direct.v6_present`（有无全局 IPv6 地址 + `::/0` 路由）——校园网实测常常**没有**，所以直连腿必须发现式注册，不能硬编两条。
+
+  - **`us` 成员额外记事实**（2026-12-24，docs\bugs.md #22）：`kernel_remarks` / `kernel_nodes`（读 `binConfigs\config.json`）。10808 只是"v2rayN 当前内核"的别名，不留下这份证据，事后根本无法判断那段时间 `us` 究竟是谁在出口。**判定只写在 Watch-Quota 的 `Test-BucketIdentity` 一处**，池里放事实、不放结论。
+  - **消费方按 mtime 重读**：Watch-Quota 的 `Load-EgressPool` 每轮比对 mtime。原先只在启动时读一次，而守护一跑就是几天 —— 换血后的新成员、新实测出口整天不生效。
   - 为什么要它：出口清单原先抄在三处（shim 的 `BUCKET_PORTS`、Watch-Quota 的 `$BucketOrder`、心跳的端口表），加一个出口改三处；且"消费者手里的东西是否跟上换血"没有统一判据。现在生产者唯一，比对 `gen` 就能发现过期。
   - 失败**不影响订阅**：整段包在 try 里，只打 `[WARN]`（订阅才是主产物）。
   - PS 5.1 注意：`ConvertTo-Json` 对单元素数组会塌成对象，消费方（Python）必须兼容 dict/list 两种形状。
@@ -112,7 +115,13 @@
 
 30 路并发走隧道 `30/30` 成功、峰值 30 条会话命中 30 个节点——源站扛得住。带**自适应退避**（成功率 < 80% 时按 2/4/8 倍拉长轮间空档，实测热点上 30 路 × 6 秒猛打 5 分钟会整条链路连同 google 一起超时）。
 
+退避的指数**必须先夹再转 Int32**：`[int][Math]::Pow(2, 31)` = 2147483648 会抛 `PSInvalidCastException`，把整个心跳循环打死（`keepalive_crash.log` 里 12-20/12-23/12-24 各一次，见 docs\bugs.md #21）。
+
 健康数据写 `data\mux_health.log`（`round/ok/alive/newconn/backoff/elapsed_ms`，每 10 轮一行、>2MB 轮转），这是**唯一能反映"隧道能不能用"的判据**。
+
+每轮还带 `bucket=` 与 `conc=`（本轮并发数），否则多轮日志分不清是哪个桶、并发是多少。
+
+**冷启动爬坡（2026-12-24）**：切桶 / 隧道重载 / 守卫恢复 / 换血之后，30 路同时新建就是几十次 TLS 握手（实测 hk-b `newconn=311`），等于主动给校园网 DPI 递刀。所以 `Start-Warmup` 把并发按 `8 → 16 → 30` 爬坡，并且**健康快照的分母跟着本轮并发走** —— 否则 8 路全成功会被 shim 读成 `8/30`，当场把好隧道判坏。
 
 另**每轮**（不是每 10 轮）覆盖写一份 `data\tunnel_health`（`<epoch 秒> <ok> <total> <alive> <running|paused> <bucket>`，无 BOM），供 `Proxy-Shim.py` 逐连接判读——它是 opencode 的唯一出口，靠这份快照才能在"隧道活着但不干活"时几十秒内改走直连。心跳暂停/等待时写 `paused`，shim 把它当"未知"处理。
 
@@ -248,6 +257,8 @@
 
 读 `data\tunnel_health` 快照判定。任一条件成立就算"没有好证据"：快照缺失 / 桶名与 `data\quota_active` 不符 / `paused` / 超过 `CFST_HEALTH_MAX_AGE_MIN`（默认 10 分钟，按 epoch 与文件 mtime 双判）未更新 / 无成功样本 / 成功率低于 `CFST_TUNNEL_HEALTH_MIN_RATE`（0.8）。
 
+**迟滞（2026-12-24，docs\bugs.md #22）**：上面那句里的 0.8 现在是**恢复**阈值。降级必须同时满足 `rate <= CFST_TUNNEL_HEALTH_BAD_RATE`（默认 0.6）**且**连续 `CFST_TUNNEL_HEALTH_BAD_STREAK`（默认 2）份**不同**快照（身份键 `(epoch, ok, total, mtime)`，同一份快照被多条连接重复读到只算一次）；中间带维持上一次判定不动作。原因：单阈值在软封锁边缘必然来回切（同一分钟 22/30 判坏→送直连、24/30 判好→送回隧道），每次抖动都可能让直连腿吃 429 并被记进台账，最后凑成"隧道判坏 + 直连被锁"的 `[NO-EGRESS]` 死锁。回收已建立连接的判据仍是独立的一套（闸三，见 #20），**不要共用阈值**。
+
 判为 `bad`/`unknown` 后的退路**按主机类型分流**：
 
 | 目标 | 退路 | 理由 |
@@ -372,6 +383,8 @@ opencode 免费额度耗尽时自动换源 IP。
 - 启动时把读取偏移置到 opencode 日志末尾（历史错误不误触发），每 `CFST_QUOTA_WATCH_INTERVAL`（默认 30s）增量匹配 `Free usage limit reached` / `AI.Error.QuotaExceeded`。
 - **只在 `data\proxy_mode=proxy` 时切桶**（热点直连时不该切桶），但**额度错误分支末尾统一调 `Invoke-ShimRecycle`**（`data\shim_recycle` 序号 +1，10 分钟内最多 3 次，时间戳记 `data\shim_recycle.hist`）——即使当前是 `direct` 也会回收连接（直连出口是共享 CGNAT IPv4 / 设备 IPv6，shim 在回收时翻转优先族）。
 - 轮换顺序按 `egress_pool.json` 的 priority：`us → hk-a → hk-b → aliyun → us`（池不可用时按 `.env` 开关回退推导）；切本地 xray 桶前调 `Ensure-HkTunnel $next`，内部走 `Start-TunnelHK.ps1 -Ensure`（幂等，只在端口/进程/配置内容哈希漂移时重载；原先每次 `-Restart` 会把会话推倒重来，3 秒后的探针撞上冷启动的 `[FIRSTBYTE]` 超时，把好桶误判成"仍然耗尽"）。
+
+- **出口身份闸门 `Test-BucketIdentity`（2026-12-24）**：`us` 必须满足"内核 `binConfigs\config.json` 的 remarks=`CFST-AUTO-mux` 且节点是 IPv4"才算身份明确（xray 桶的配置由 Gen-Sub 自己生成，身份天然明确）。身份不明的桶**不作为切换目标、也不作为回滚目标**；只有所有候选都不明时才带 `[WARN]` 放行（绝不"无处可切"静默停摆）。为什么：10808 是"v2rayN 当前内核"的别名，那天它跑了 6.5 小时的别的配置，429 却按桶名把 `us` 锁了 16h。
 - 切换 = 写 `data\quota_active` 一行，等约 3 秒让 shim/心跳跟上，然后发一条 `opencode run --standalone -m $CFST_QUOTA_MODEL OK` 探针自证。
 - **探针成功判据 = stdout 有模型回复且无额度错误**（PS 5.1 用 `Start-Process` 启 `.cmd` shim 时 `ExitCode` 常为 `$null`，不能依赖退出码）。失败自动回滚上一个桶并冷却 600s（`[ABORT]`）。
 - 启动器解析 `Resolve-OpenCodeLauncher`（PATH 里是 `opencode.cmd` / `opencode.ps1`，没有 `opencode.exe`；可用 `CFST_OPENCODE_EXE` 覆盖）。
@@ -411,14 +424,20 @@ R|member|epoch                                      复探恢复样本（每成�
 - **写入门槛**：`quota` 只在探针**确实经该桶隧道出去仍报额度错误**（`Get-ShimPathSince` 里该桶有 `[proxy]` 记录）时才记。不可归因的失败**既不记 quota 也不记 route**——隧道口在听、只是没走成隧道，多是 shim 侧瞬时判定，记了等于把好桶锁住。
 - **成功切换也要记旧桶**（`Set-PrevBucketQuotaLedger`，2026-12-17 补）：`$probe.Ok` 时除了清掉目标桶的旧记录，还要把刚报 429 的 `$prev` 记成 `quota`（同样 8h→4h→2h→1h→45m）。此前成功分支只清不记，旧桶在台账里是"健康"的，换桶还会再轮到它（实测 20:07 hk-a 切 hk-b 后 ledger 为空）。门槛：窗口内 `tunnel > 0` 才记；纯直连已被预检拦去记直连腿，`tunnel=0 且 direct=0` 属不可归因、不记。已有记录时保留 `step`（阶梯不退回 0）。
 - **成员可以不是桶**：`direct-v4` / `direct-v6`（直连腿）也用同一张台账。额度错误分支先做**归因预检**：`Get-ShimPathSince` 窗口内若"经隧道 0 条 / 走直连 N 条"，说明这条 429 来自直连出口（实测校园网直连腿能到网关，`curl -4 https://opencode.ai/` = 200/2.05s），于是把日志里的 `member=direct-vX` 记成 `quota` 台账、**不动隧道桶**，并回收连接让 shim 重读台账（之后 shim 会 `[NO-EGRESS]` 而不是继续伪装成额度错误）。
+
+- **记额度台账只有一个入口 `Set-QuotaLedger`**（2026-12-24）：① 先过身份闸门，不明就只记 `route`（30min）而不是 8h 阶梯；② `-DirectLeg` 一律 `route` 短冷却 —— 直连是 CGNAT/热点出口，重连就换 IP，锁 8h 只会把兜底路锁死（当天 19:20 那条 `direct-v4` 就是热点期的错误在 `proxy_mode` 还没跟上时记的）；③ 能拿到出口 IP 就写进 `reason`，并把**共用同一出口 IP 的其它桶**一并标记（额度按 IP 计，桶名只是别名，省一次白跑的切换）。
 - **归因按最终出口分类**（2026-12-17 修，别改回去）：`[FIRSTBYTE-DIRECT]` / `[FIRSTBYTE]…直连重试` 是"隧道改道直连"，要从 `[proxy]` 计数里扣；`[gate->direct]` / `[break->direct]` / `[direct]` 是"本来就没走隧道"，**不能重复扣**；`[NO-EGRESS]` 单独记 `refused`。返回值含 `tunnel / direct / refused / members`。
 - **直连腿的复探只验可达性**：`proxy_mode=proxy` 时 shim 不会把请求交给直连，发模型请求根本测不到那条腿，所以 `curl -4/-6 --noproxy '*'` 通了就撤销记录，额度状态由下一次真实错误重新学习（最多多误伤一次请求）。
 - **反向信号**：读 `data\tunnel_fail`（shim 写；`CFST_TUNNEL_FAIL_WINDOW_SEC=180` 内达 `CFST_TUNNEL_FAIL_TRIGGER=3` 次）→ **先自愈再判定**：`Start-TunnelHK -Ensure` 重载后复测，通了打 `[HEAL]` 不记台账，仍不通才记 `route`（`CFST_ROUTE_RETRY_MIN=30` 分钟）。`us` 不在这里重载 v2rayN（归提权任务 `CFST-Reload-Core`，两边同时重启只会互相打断 mux 会话）。
+
+- **隧道判死会直接换桶**（2026-12-24，`Invoke-SwitchAfterDeadTunnel`）：`[HEAL]` 重载后仍不可达 → 立刻换到下一个"身份明确 + 端口在监听 + 出口 IP 问得出来"的桶（`[SWITCH-ROUTE]`，两次之间至少隔 300s）。**不发额度探针** —— 这是链路问题，不该烧模型请求。为什么：原先只写 `route` 台账不换桶，`us` 从 12:51 起三次被判隧道不可达，6 小时没有任何自救动作。
 - **退避阶梯**：`CFST_QUOTA_LADDER_HOURS`（默认 `8,4,2,1`）→ 走完落到 `CFST_QUOTA_PROBE_FLOOR_MIN`（默认 45 分钟）。形状照着"每天重置一次 + 约 08:00 开始用、20:30 后不用"设计：20:00 判耗尽 → 探测点落在 04:00（在睡，顺延）→ 08:00 → 10:00 → 11:00 → 之后每 45 分钟。
 - **学重置时刻**：日志里没有可用字段（30MB 日志中 `retryAfterMs` / `reset at` 全 0 命中，端点也没有 `x-ratelimit-*` 头），所以每次 quota 复探成功存一个 `R` 样本；攒够 2 个即用中位数小时做锚点，下次直接睡到"锚点前 20 分钟"（最少等 45 分钟）；阶梯走得够久仍未恢复说明锚点过期，自动弃用回阶梯。
 - **两类复探两种成本**：`quota` 花 1 次真实模型请求（并临时把 `quota_active` 切到该成员，否则探针根本不走它、测不出额度）；`route` 只查端口 + cloudflare trace，**零额度成本**。每 tick 最多处理一个到期成员，唤醒后不连环探测。
 - 隧道口没监听时**先 `Ensure` 再判死**（`[HEAL]`），避免"一分钟能修好的事被锁 30 分钟"。
 - `-Status` 与 `[START]` 都会打印：池来源与 `generation`、成员端口/owner、阶梯、台账条目与剩余时间、重置锚点、`tunnel_fail` 阈值。
+
+- 人工开关（都不抢守护的单实例）：`-Status` 逐桶打印**身份判定**与池内实测出口；`-SwitchBucket <桶>` 人工切桶（先 Ensure、验端口、问出口 IP，再发回收序号）；`-Clear <成员|all>` 清台账，**只有真清掉记录才发回收**（否则等于白打断用户正在跑的回答）。台账文件按 mtime 每轮 `Sync-Ledger` 重读，所以人工改文件不会被下次整文件写回吞掉。
 
 **`CFST_QUOTA_MODEL` 必须是模型 ID，不是显示名**：`opencode/deepseek-v4.1-flash-free`。模型列表页上的名字带日期后缀（如 `DeepSeek V4.1 Flash 1214 Free`），填显示名会让探针永远失败、把**好桶**误判成"仍然耗尽"。改这一项后必须重启额度守护（它只在启动时读一次）。
 
