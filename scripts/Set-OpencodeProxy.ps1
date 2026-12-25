@@ -1,6 +1,8 @@
 ﻿param(
-  [ValidateSet('On', 'Off', 'Status', 'AutoDetect', 'Clear')]
+  [ValidateSet('On', 'Off', 'Status', 'AutoDetect', 'Clear', 'Lock', 'Unlock')]
   [string]$Action = 'Status',
+  [string]$Mode = '',          # Lock 用：proxy | direct | quota
+  [int]$TtlMinutes = 0,        # Lock 用：锁定时长（分钟）；0 = 永久
   [switch]$Probe,
   [switch]$NoRestart      # 不重启 opencode 后台服务（调试用）
 )
@@ -10,10 +12,12 @@
 # ============================================================================
 # 结论先说：**不再按网络改环境变量**。HTTPS_PROXY 永久指向本地 shim
 # （默认 http://127.0.0.1:10815），切网只是往 data\proxy_mode 写一行
-# 'direct' / 'proxy'，由 shim 逐条连接决定去向：
-#   proxy  → HTTP CONNECT 给 v2rayN 的 mixed 入口（10808）→ 走 CF 隧道
+# 'direct' / 'proxy' / 'quota'，由 shim 逐条连接决定去向：
+#   proxy  → HTTP CONNECT 给 v2rayN 的 mixed 入口（10808）→ 走 CF 隧道（校园）
 #   direct → 自己直连目标站
+#   quota  → 仅额度主机（opencode.ai 及其子域）走隧道，其余直连（热点，默认）
 #   proxy 但隧道没起来 → shim 自动降级直连（日志 [FALLBACK]），不把调用方打死
+# 非校园时写哪种模式由 CFST_HOTSPOT_MODE 决定（默认 quota，见 docs\bugs.md #23）。
 #
 # ---- 为什么废弃"改环境变量 + 重启服务"的老做法（实测踩坑）----
 # 环境变量只对新进程生效，而真正发请求的是常驻的 `opencode serve --service`，
@@ -39,6 +43,8 @@
 # 用法：
 #   .\scripts\Set-OpencodeProxy.ps1 -Action AutoDetect   # 按 SSID 自动决定（守护调它）
 #   .\scripts\Set-OpencodeProxy.ps1 -Action On / Off     # 手动强制 隧道 / 直连
+#   .\scripts\Set-OpencodeProxy.ps1 -Action Lock -Mode quota -TtlMinutes 60  # 锁定模式（0=永久）
+#   .\scripts\Set-OpencodeProxy.ps1 -Action Unlock       # 解除锁定并立即自动判定
 #   .\scripts\Set-OpencodeProxy.ps1 -Action Status -Probe
 #   .\scripts\Set-OpencodeProxy.ps1 -Action Clear        # 逃生口：清掉代理变量，彻底不经过 shim
 # ============================================================================
@@ -69,6 +75,7 @@ $t = 0
 if ([int]::TryParse($env:CFST_TUNNEL_PORT, [ref]$t) -and $t -gt 0) { $TunnelPort = $t }
 
 $ModeFile  = Join-Path $ProjectRoot 'data\proxy_mode'
+$manualFile = Join-Path $ProjectRoot 'data\proxy_manual'
 $proxyUrl  = "http://127.0.0.1:$ShimPort"
 # localhost / 内网段必须排除：opencode 客户端要访问它自己起的 localhost API，
 # 被代理掉表现为"模型列表 0 条"（踩过）。
@@ -81,6 +88,12 @@ if (-not [string]::IsNullOrWhiteSpace($env:CFST_OPENCODE_CAMPUS_SSID)) {
 }
 if ($campusSsids.Count -eq 0) { $campusSsids = @('ZJPU-WLAN') }
 $restartEnabled = ($env:CFST_PROXY_WATCH_RESTART -ne '0')
+
+# 非校园（热点）模式（2026-12-25）：quota = 仅额度主机走隧道（默认）；
+# direct = 全部直连（旧行为）；proxy = 全部走隧道（排障用）。非法值回退 quota。
+$hotspotMode = 'quota'
+$hm = ('' + $env:CFST_HOTSPOT_MODE).Trim().ToLower()
+if ($hm -eq 'proxy' -or $hm -eq 'direct' -or $hm -eq 'quota') { $hotspotMode = $hm }
 
 # ---------------------------------------------------------------------------
 # 网络身份（与 Watch-OpencodeProxy.ps1 保持一致）
@@ -115,17 +128,38 @@ function Test-CampusNetwork([string]$Name) {
 function Read-Mode {
   try {
     $m = ([System.IO.File]::ReadAllText($ModeFile)).Trim().ToLower()
-    if ($m -eq 'proxy' -or $m -eq 'direct') { return $m }
+    if ($m -eq 'proxy' -or $m -eq 'direct' -or $m -eq 'quota') { return $m }
   } catch { }
   return 'direct'
 }
 
 function Write-Mode([string]$Mode) {
-  if ($Mode -ne 'proxy' -and $Mode -ne 'direct') { throw "非法模式: $Mode" }
+  if ($Mode -ne 'proxy' -and $Mode -ne 'direct' -and $Mode -ne 'quota') { throw "非法模式: $Mode" }
   $dir = Split-Path $ModeFile -Parent
   if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
   # 无 BOM（shim 用 Python 读，带 BOM 会让 'proxy' 变成 'proxy' 匹配失败）
   [System.IO.File]::WriteAllText($ModeFile, $Mode + "`n", (New-Object System.Text.UTF8Encoding $false))
+}
+
+# 手动锁定 data\proxy_manual：内容 = 到期 epoch 秒；0 或旧版空文件 = 永久锁定。
+function Get-LockState {
+  $st = @{ Exists = $false; Active = $false; Expired = $false; Permanent = $false; Until = [long]0 }
+  if (-not (Test-Path $manualFile)) { return $st }
+  $st.Exists = $true
+  $raw = ''
+  try { $raw = ([System.IO.File]::ReadAllText($manualFile)).Trim() } catch { }
+  $until = [long]0
+  if ($raw -match '^\d+$') { [void][long]::TryParse($raw, [ref]$until) }
+  if ($until -le 0) {
+    $st.Active = $true; $st.Permanent = $true
+    return $st
+  }
+  if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $until) {
+    $st.Expired = $true
+    return $st
+  }
+  $st.Active = $true; $st.Until = $until
+  return $st
 }
 
 # ---------------------------------------------------------------------------
@@ -268,6 +302,75 @@ function Restart-OpencodeService {
 }
 
 # ---------------------------------------------------------------------------
+# 自动判定：返回 0（成功/保持/跳过）或 2（shim 起不来）
+# ---------------------------------------------------------------------------
+function Invoke-AutoDetect {
+  $net = Get-NetworkName
+  if (-not $net) {
+    Write-Host '[SKIP] 读不到当前网络身份（有线/隐藏网络？），保持现状不改'
+    return 0
+  }
+  $campus = Test-CampusNetwork $net.Name
+  $wantMode = if ($campus) { 'proxy' } else { $hotspotMode }
+  $curMode  = Read-Mode
+  Write-Host ("[NET] {0}（{1}，判据 {2}）→ 模式={3}，当前={4}" -f $net.Name, $net.Alias, $net.Kind, $wantMode, $curMode)
+  Write-Host ("      校园名单：{0}" -f ($campusSsids -join ', '))
+
+  # shim 必须活着，否则 HTTPS_PROXY 指向它就是自杀
+  if (-not (Test-PortListening $ShimPort) -and -not (Start-Shim)) {
+    Write-Host "[FAIL] 判定为 $wantMode，但 Proxy-Shim 起不来；不改动环境变量"
+    return 2
+  }
+
+  # 只有首次（或值不对）才动环境变量；动了就要重启一次服务
+  $envChanged = Ensure-ProxyEnv
+
+  # 手动锁定（2026-12-11；2026-12-25 加 TTL，docs\bugs.md #23）：
+  # data\proxy_manual 有效期内不改 proxy_mode；TTL 到期则自动删除并继续判定。
+  # 起因是校园网下 quota 桶 hk-a 整天没被测过（tunnel_health 停在 08:02 paused us），
+  # 健康闸 fail-open，于是每条新连接都先等 8s 首字节超时才回退直连。用户手动固化
+  # direct 后，断网重连/换 SSID 不该再把它改回 proxy。
+  $lock = Get-LockState
+  if ($lock.Expired) {
+    Remove-Item $manualFile -Force -ErrorAction SilentlyContinue
+    Write-Host '[MANUAL] data\proxy_manual 已过期，自动解除锁定并继续自动判定'
+    $lock = Get-LockState
+  }
+  if ($lock.Active) {
+    $untilTxt = if ($lock.Permanent) { '永久' }
+                else { '至 ' + [DateTimeOffset]::FromUnixTimeSeconds($lock.Until).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss') }
+    Write-Host ("[MANUAL] skip auto-switch (proxy_manual present, {0}) → keep {1}" -f $untilTxt, $curMode)
+    if ($envChanged) {
+      if ($NoRestart -or -not $restartEnabled) {
+        Write-Host '[NEXT] 已跳过重启：需手动重启 opencode 后台服务才生效'
+      } else {
+        Write-Host ("[RESTART] opencode 后台服务：{0}" -f (Restart-OpencodeService))
+      }
+    }
+    return 0
+  }
+
+  $changed = $false
+  if ($wantMode -ne $curMode) { Write-Mode $wantMode; $changed = $true; Write-Host "[RUN] proxy_mode = $wantMode" }
+
+  if (-not $changed -and -not $envChanged) {
+    Write-Host '[OK] 状态一致，无需变更（幂等，不写文件、不重启）'
+    return 0
+  }
+  if ($envChanged) {
+    Write-Host "[RUN] HTTPS_PROXY 已指向 shim：$proxyUrl"
+    if ($NoRestart -or -not $restartEnabled) {
+      Write-Host '[NEXT] 已跳过重启：需手动重启 opencode 后台服务才生效'
+    } else {
+      Write-Host ("[RESTART] opencode 后台服务：{0}" -f (Restart-OpencodeService))
+    }
+  } elseif ($changed) {
+    Write-Host '[OK] 只改了模式文件，shim 逐条连接生效（无需重启任何进程）'
+  }
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # 动作
 # ---------------------------------------------------------------------------
 switch ($Action) {
@@ -310,73 +413,71 @@ switch ($Action) {
   }
 
   'AutoDetect' {
-    $net = Get-NetworkName
-    if (-not $net) {
-      Write-Host '[SKIP] 读不到当前网络身份（有线/隐藏网络？），保持现状不改'
-      exit 0
-    }
-    $wantMode = if (Test-CampusNetwork $net.Name) { 'proxy' } else { 'direct' }
-    $curMode  = Read-Mode
-    Write-Host ("[NET] {0}（{1}，判据 {2}）→ 模式={3}，当前={4}" -f $net.Name, $net.Alias, $net.Kind, $wantMode, $curMode)
-    Write-Host ("      校园名单：{0}" -f ($campusSsids -join ', '))
+    $rc = Invoke-AutoDetect
+    exit $rc
+  }
 
-    # shim 必须活着，否则 HTTPS_PROXY 指向它就是自杀
+  'Lock' {
+    $m = ('' + $Mode).Trim().ToLower()
+    if ($m -notin @('proxy', 'direct', 'quota')) {
+      Write-Host "[FAIL] -Action Lock 需要 -Mode proxy|direct|quota（收到 '$Mode'）"
+      exit 1
+    }
+    if ($TtlMinutes -lt 0) {
+      Write-Host ("[FAIL] -TtlMinutes 不能为负（收到 {0}）" -f $TtlMinutes)
+      exit 1
+    }
     if (-not (Test-PortListening $ShimPort) -and -not (Start-Shim)) {
-      Write-Host "[FAIL] 判定为 $wantMode，但 Proxy-Shim 起不来；不改动环境变量"
-      exit 2
+      Write-Host '[FAIL] Proxy-Shim 起不来（检查 python / scripts\Proxy-Shim.py）'
+      exit 1
     }
-
-    # 手动锁定（2026-12-11）：data\proxy_manual 存在时不自动改 proxy_mode。
-    # 起因是校园网下 quota 桶 hk-a 整天没被测过（tunnel_health 停在 08:02 paused us），
-    # 健康闸 fail-open，于是每条新连接都先等 8s 首字节超时才回退直连。用户手动固化
-    # direct 后，断网重连/换 SSID 不该再把它改回 proxy。要恢复自动切换：删掉该文件。
-    # 只有首次（或值不对）才动环境变量；动了就要重启一次服务
-    $envChanged = Ensure-ProxyEnv
-
-    # 手动锁定（2026-12-11）：data\proxy_manual 存在时不自动改 proxy_mode。
-    # 起因是校园网下 quota 桶 hk-a 整天没被测过（tunnel_health 停在 08:02 paused us），
-    # 健康闸 fail-open，于是每条新连接都先等 8s 首字节超时才回退直连。用户手动固化
-    # direct 后，断网重连/换 SSID 不该再把它改回 proxy。要恢复自动切换：删掉该文件。
-    $manualFile = Join-Path $ProjectRoot 'data\proxy_manual'
-    if (Test-Path $manualFile) {
-      Write-Host ("[MANUAL] skip auto-switch (proxy_manual present) → keep {0}" -f $curMode)
-      if ($envChanged) {
-        if ($NoRestart -or -not $restartEnabled) {
-          Write-Host '[NEXT] 已跳过重启：需手动重启 opencode 后台服务才生效'
-        } else {
-          Write-Host ("[RESTART] opencode 后台服务：{0}" -f (Restart-OpencodeService))
-        }
-      }
-      exit 0
+    Write-Mode $m
+    $until = [long]0
+    if ($TtlMinutes -gt 0) {
+      $until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + ([long]$TtlMinutes * 60)
     }
-
-    $changed = $false
-    if ($wantMode -ne $curMode) { Write-Mode $wantMode; $changed = $true; Write-Host "[RUN] proxy_mode = $wantMode" }
-
-    if (-not $changed -and -not $envChanged) {
-      Write-Host '[OK] 状态一致，无需变更（幂等，不写文件、不重启）'
-      exit 0
+    $dir = Split-Path $manualFile -Parent
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    # 无 BOM；0 = 永久锁（旧版 0 字节空文件同样按永久处理）
+    [System.IO.File]::WriteAllText($manualFile, ('' + $until) + "`n", (New-Object System.Text.UTF8Encoding $false))
+    if ($TtlMinutes -gt 0) {
+      $untilTxt = [DateTimeOffset]::FromUnixTimeSeconds($until).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+      Write-Host ("[OK] 已锁定模式 = {0}（TTL {1} 分钟，至 {2}）；到期后自动解除" -f $m, $TtlMinutes, $untilTxt)
+    } else {
+      Write-Host ("[OK] 已永久锁定模式 = {0}（解除：-Action Unlock）" -f $m)
     }
-    if ($envChanged) {
-      Write-Host "[RUN] HTTPS_PROXY 已指向 shim：$proxyUrl"
+    if (Ensure-ProxyEnv) {
+      Write-Host "[RUN] HTTPS_PROXY 已迁移到 shim（$proxyUrl）"
       if ($NoRestart -or -not $restartEnabled) {
         Write-Host '[NEXT] 已跳过重启：需手动重启 opencode 后台服务才生效'
       } else {
         Write-Host ("[RESTART] opencode 后台服务：{0}" -f (Restart-OpencodeService))
       }
-    } elseif ($changed) {
-      Write-Host '[OK] 只改了模式文件，shim 逐条连接生效（无需重启任何进程）'
+    } else {
+      Write-Host '[OK] 环境变量已指向 shim，无需重启'
     }
-    exit 0
+  }
+
+  'Unlock' {
+    if (Test-Path $manualFile) {
+      Remove-Item $manualFile -Force
+      Write-Host '[OK] 已删除 data\proxy_manual（手动锁定解除）'
+    } else {
+      Write-Host '[OK] data\proxy_manual 不存在（本来就没有手动锁定）'
+    }
+    # 立即做一次自动判定，免得还要等网络变化
+    $rc = Invoke-AutoDetect
+    exit $rc
   }
 
   'Status' {
     $net = Get-NetworkName
     Write-Host '=== 网络身份 ==='
     if ($net) {
-      $want = if (Test-CampusNetwork $net.Name) { 'proxy' } else { 'direct' }
+      $want = if (Test-CampusNetwork $net.Name) { 'proxy' } else { $hotspotMode }
       Write-Host ("  当前网络 : {0}（{1}，判据 {2}）" -f $net.Name, $net.Alias, $net.Kind)
       Write-Host ("  校园名单 : {0}" -f ($campusSsids -join ', '))
+      Write-Host ("  热点模式 : {0}（CFST_HOTSPOT_MODE：quota=仅额度主机走隧道 / direct=全直连 / proxy=全走隧道）" -f $hotspotMode)
       Write-Host ("  应为模式 : {0}" -f $want)
     } else {
       Write-Host '  当前网络 : 读不到（有线/隐藏网络）'
@@ -384,6 +485,17 @@ switch ($Action) {
 
     Write-Host '=== 切换状态 ==='
     Write-Host ("  data\proxy_mode : {0}" -f (Read-Mode))
+    $lk = Get-LockState
+    if (-not $lk.Exists) {
+      Write-Host '  手动锁 : 无'
+    } elseif ($lk.Permanent) {
+      Write-Host '  手动锁 : 有效（永久；AutoDetect 只保持模式不改写）'
+    } elseif ($lk.Active) {
+      $leftMin = [int][Math]::Ceiling(($lk.Until - [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) / 60)
+      Write-Host ("  手动锁 : 有效（至 {0}，剩余约 {1} 分钟）" -f [DateTimeOffset]::FromUnixTimeSeconds($lk.Until).ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'), $leftMin)
+    } elseif ($lk.Expired) {
+      Write-Host '  手动锁 : 已过期（下次 AutoDetect / 守护轮询会自动删除）'
+    }
     Write-Host ("  期望 HTTPS_PROXY : {0}" -f $proxyUrl)
     $hkcu = Get-UserEnv 'HTTPS_PROXY'
     $mark = if ([string]::IsNullOrWhiteSpace($hkcu)) { '未设置（还没迁移到 shim）' }

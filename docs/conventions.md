@@ -108,7 +108,7 @@ CF 免费计划只回源固定端口（443/8443/2096/2083 等）。脚本警告 
 
 - Xray 客户端开 `mux.enabled` 连现有 sing-box 源站可用（sing-box 认 mux.cool，源站无需改动），20 个请求在链路上只产生 1 条 TLS 连接。
 - 但 **mux 连接空闲约 9 秒即被回收**，所以只靠 mux 不开保活，收益会被"两次点击之间的空档"吃掉。
-- **必须配 `scripts\Keep-Mux-Alive.ps1` 心跳保活**（背靠背 30 路并发 + 轮间 3 秒），这才是"每个 IP 只握 1 次手"的完整方案。
+- **必须配 `scripts\Keep-Mux-Alive.ps1` 心跳保活**（仅 `proxy_mode=proxy` 时运行；背靠背并发 + 轮间 3 秒，并发按出口边数封顶为 `min($Concurrency, max(2, edge_count))`，单出口 `aliyun` 只跑 2 路），这才是"每个 IP 只握 1 次手"的完整方案。
 - v2rayN 的 mux 是逐节点的 `_node.MuxEnabled ?? false`（源码 `V2rayOutboundService.cs` / `SingboxOutboundService.cs`），订阅链接带不了、30 个节点无法手工勾，因此 `Gen-Sub.ps1` 额外产出整包配置订阅 `data\v2rayN_mux.txt`。
 - Reality 保底当前**没有可用 IP**，拿到干净 VPS IP 前不再讨论。
 
@@ -124,15 +124,16 @@ CF 免费计划只回源固定端口（443/8443/2096/2083 等）。脚本警告 
 
 ## 10. 额度桶是"写一行文本就切换"
 
-opencode 免费额度**按源 IP 计**（`bugs.md` #15 已用受控 A/B 证实），三个桶：
+opencode 免费额度**按源 IP 计**（`bugs.md` #15 已用受控 A/B 证实），四个桶：
 
 | 桶 | 端口 | 配置来源 |
 |---|---|---|
 | `us` | 10808 | v2rayN mux（`binConfigs\config.json`） |
 | `hk-a` | 10818 | 独立 xray（`data\xray_hk_config.json` 的 `HK-A-*`） |
 | `hk-b` | 10828 | 独立 xray（`data\xray_hk_config.json` 的 `HK-B-*`） |
+| `aliyun` | 10838 | 独立 xray（`data\xray_hk_config.json` 的 `ALIYUN-*`） |
 
-由 `data\quota_active` 一行决定；`Proxy-Shim.py` 每条连接读它选端口，`Keep-Mux-Alive.ps1` 每轮读它选保活目标，`Watch-Quota.ps1` 写它完成轮换。
+由 `data\quota_active` 一行决定；`Proxy-Shim.py` 每条连接读它选端口，`Keep-Mux-Alive.ps1` 每轮读它选保活目标，`Watch-Quota.ps1` 写它完成轮换。热点 `proxy_mode=quota` 时还会按 `CFST_HOTSPOT_PREFER_BUCKET`（默认 `aliyun`）对齐偏好桶；回到校园 `proxy` 时让位给顺序更靠前的可用桶。手动锁 `data\proxy_manual` 支持 TTL（内容为到期 epoch 秒，`0`/空 = 永久），到期由 `Watch-OpencodeProxy.ps1` 自动删除并恢复 AutoDetect。
 
 **新增桶 = 加一条 `BUCKET_PORTS` 映射 + 一个 tunnel inbound**，不改任何进程。杭州节点已备案，**跳过不用**。
 

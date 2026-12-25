@@ -1,6 +1,8 @@
 """
 CFST Proxy-Shim: HTTPS_PROXY forever points here; auto-switches between
-direct-connect and tunnel-forward based on data/proxy_mode file.
+direct-connect and tunnel-forward based on data/proxy_mode file
+(direct = all direct, proxy = all through tunnel, quota = only quota hosts
+through tunnel and the rest direct).
 
 Usage: python scripts/Proxy-Shim.py [--port <port>]
 Default CFST_PROXY_SHIM_PORT=10815, tunnel port CFST_TUNNEL_PORT=10808 (bucket 'us').
@@ -543,7 +545,7 @@ _last_mtime = 0.0
 
 def read_mode() -> str:
     """
-    Read data/proxy_mode ('direct' | 'proxy'), cached on mtime.
+    Read data/proxy_mode ('direct' | 'proxy' | 'quota'), cached on mtime.
 
     The stat is kept per call so a network switch takes effect on the very next
     connection; only the file read is skipped when the mtime is unchanged.
@@ -555,7 +557,7 @@ def read_mode() -> str:
             return _last_mode
         with open(MODE_FILE, 'r', encoding='utf-8-sig') as f:
             mode = f.read().strip()
-        if mode in ('direct', 'proxy'):
+        if mode in ('direct', 'proxy', 'quota'):
             _last_mode = mode
             _last_mtime = mtime
             return mode
@@ -729,7 +731,9 @@ def direct_fallback_allowed():
     if QUOTA_DIRECT_FALLBACK == '1':
         return True, '总是兜底(逃生口)'
     names = direct_members()
-    blocked = [m for m in names if ledger_blocks(m, 'quota')]
+    # 台账里任何未过期记录（quota 或 route）都说明这条直连腿当前不可用：
+    # route 记录来自直连不可达/复探没走成隧道，继续兜底只会把链路故障伪装成额度错误。
+    blocked = [m for m in names if ledger_blocks(m)]
     if blocked and len(blocked) == len(names):
         return False, f'直连出口都在台账里({",".join(blocked)})'
     if blocked:
@@ -1787,6 +1791,8 @@ async def _handle_client(reader, writer):
             return
         
         # ---- Step 3: Determine mode + which quota bucket to egress from ----
+        # mode: direct = 全部直连；proxy = 全部按门控走隧道（校园）；
+        #       quota = 仅额度主机走隧道，其余直连（热点，见 docs\bugs.md #23）
         mode = read_mode()
         bucket = read_quota()
 
@@ -1801,9 +1807,14 @@ async def _handle_client(reader, writer):
         #     卡 8~25 秒"，不能回退。
         # 能压过这条规则的只有**桶级熔断**（真实首字节超时攒够次数）——
         # 那才是"隧道活着但不干活"的直接证据。两条路都保留互相回退。
-        use_tunnel = (mode == 'proxy')
+        use_tunnel = mode in ('proxy', 'quota')
         prefix = ''
-        if use_tunnel:
+        if mode == 'quota' and not is_quota_host(dest_host):
+            # 热点 quota 模式：只有按出口 IP 计额度的网关主机才值得走隧道，
+            # 普通网站直连即可——不做健康门控、不探针、不付首字节预算。
+            use_tunnel = False
+            prefix = 'quota->'
+        elif use_tunnel:
             level, reason = tunnel_health_usable(bucket)
             if level != 'good':
                 quota_host = is_quota_host(dest_host)
@@ -2140,7 +2151,7 @@ async def main_loop():
     # banner 里带上池/台账/兜底策略：这三项决定了"隧道失败时这条连接会怎么走"，
     # 排障时必须一眼看到，否则又要靠翻日志反推（docs\bugs.md #17 的排查成本就在这）。
     direct_names = direct_members()
-    blocked = [m for m in direct_names if ledger_blocks(m, 'quota')]
+    blocked = [m for m in direct_names if ledger_blocks(m)]
     banner = (f'Shim started on http://127.0.0.1:{SHIM_PORT} '
               f'(tunnel :{tunnel_port_for(bucket)} bucket={bucket}, '
               f'mode={read_mode()}, egress={EGRESS_FAMILY}/{af_name(_egress_af)}, '

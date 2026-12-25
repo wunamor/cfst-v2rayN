@@ -138,6 +138,7 @@ $sampleFile        = Join-Path $ProjectRoot 'data\resource_sample.csv'
 # ---- 心跳保活看护（2026-12-16 新增）----
 # 心跳进程此前没有任何监管：实测 11:20 静默死亡，8 小时无人发现，连带香港桶不再换血。
 $modeFile          = Join-Path $ProjectRoot 'data\proxy_mode'
+$manualFile        = Join-Path $ProjectRoot 'data\proxy_manual'
 $healthFile        = Join-Path $ProjectRoot 'data\tunnel_health'
 $kaStateFile       = Join-Path $ProjectRoot 'data\keepalive_restart.state'
 $KaRestartGap      = Get-IntEnv 'CFST_KEEPALIVE_RESTART_GAP' 300
@@ -290,7 +291,7 @@ function Test-KeepAliveRunning {
 function Invoke-KeepAliveWatch {
   if ($KaWatchOff) { return }
 
-  # 隧道当前没在用就不该有心跳：proxy_mode=direct（多半是手机热点）时心跳自己的守卫会暂停，
+  # 隧道当前不是全量在用就不该有心跳：proxy_mode=direct / quota（手机热点）时心跳自己的守卫会暂停，
   # 此时"没有活跃心跳"是正常状态，强行拉起只会白烧手机流量。读不到按"需要心跳"处理。
   $mode = ''
   try { $mode = ([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower() } catch { }
@@ -375,6 +376,20 @@ function Write-ResourceSample([int]$Round) {
   } catch { }
 }
 
+# 手动锁定 TTL（2026-12-25，docs\bugs.md #23）：data\proxy_manual 内容为到期 epoch 秒，
+# 0/空 = 永久。到期后删除文件并返回 $true，由主循环触发一次 AutoDetect（不等网络变化）。
+function Remove-ExpiredManualLock {
+  if (-not (Test-Path $manualFile)) { return $false }
+  $raw = ''
+  try { $raw = ([System.IO.File]::ReadAllText($manualFile)).Trim() } catch { }
+  $until = [long]0
+  if ($raw -match '^\d+$') { [void][long]::TryParse($raw, [ref]$until) }
+  if ($until -le 0 -or [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -lt $until) { return $false }
+  try { Remove-Item $manualFile -Force -ErrorAction Stop } catch { return $false }
+  Write-WatchLog '[MANUAL] lock expired, removed proxy_manual; re-run AutoDetect'
+  return $true
+}
+
 $probeFails = 0                       # 连续探针失败次数，连续 2 次才判挂起
 $round = 0
 $SampleEvery = Get-IntEnv 'CFST_SHIM_SAMPLE_EVERY' 3   # 每 N 轮采一次资源样本（默认 3 ≈ 30s）
@@ -455,10 +470,16 @@ while ($true) {
   # 放在 shim 探针之后、net-change 判定之后，保证每轮都会执行（不依赖 needRun）。
   if ($KaCheckEvery -gt 0 -and ($round % $KaCheckEvery) -eq 0) { Invoke-KeepAliveWatch }
 
-  # 手动锁定（2026-12-11）：data\proxy_manual 存在时，网络变化不再触发自动改写。
-  # 只拦 net-change；shim 挂了（reason=shim-hung/retry）仍要走 AutoDetect 把它捞回来。
+  # 手动锁定 TTL（2026-12-25，docs\bugs.md #23）：到期后每个轮询周期自动删锁并触发
+  # 一次 AutoDetect，不用等网络变化（0/空 = 永久锁，不删）。
+  $lockRemoved = Remove-ExpiredManualLock
+  $lockPresent = Test-Path $manualFile
+  if ($lockRemoved -and -not $needRun) { $needRun = $true; $reason = 'lock-expired' }
+
+  # 手动锁定（2026-12-11；2026-12-25 加 TTL）：data\proxy_manual 有效期内，网络变化不再触发自动改写。
+  # 只拦 net-change；shim 挂了（reason=shim-hung/retry）和锁过期（lock-expired）仍要走 AutoDetect。
   # 真正写 proxy_mode 的是 Set-OpencodeProxy.ps1，那里也有一道同样的守卫（双保险）。
-  if ($needRun -and $reason -eq 'net-change' -and (Test-Path (Join-Path $ProjectRoot 'data\proxy_manual'))) {
+  if ($needRun -and $reason -eq 'net-change' -and $lockPresent) {
     Write-WatchLog '[MANUAL] skip auto-switch (proxy_manual present)'
     $lastNet = $name
     $pendingCount = 0

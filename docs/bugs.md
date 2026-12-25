@@ -432,3 +432,62 @@ us   (10808) : 204 1.6s  | 204 1.2s  | 204 1.2s      ← 但 us 额度已用完
 - **单阈值判据在噪声带里必然抖动**。凡"降级/恢复"都会产生代价的判定，都要做成双阈值 + 连续计数。
 - **"没有额度错误"不等于"不用动"**。隧道已判死时不换桶，等于把用户留在无出口状态里；
   换桶的成本（一次心跳重建）远小于持续 [NO-EGRESS]。
+
+## 23. 热点期的手动锁、选桶 pass 2、直连 route 记录与自愈一起卡死切换（2026-12-25）
+
+**现象**：网络已是手机热点 `lyc-phone`，但 `data\proxy_mode` 一直停在 `proxy`（隧道全量走），
+热点的普通流量也被送进隧道；`Watch-Quota` 只在 `proxy` 下工作，额度错误虽被处理却反复绕圈：
+`aliyun` 耗尽后 `hk-a` 探针也耗尽并留下 8h quota 台账，只剩 `hk-b` 没试，守护停在 `aliyun`。
+
+**根因（同一晚暴露的五条边界）**：
+
+1. **残留的手动锁无 TTL**：`data\proxy_manual` 是 16:19:05 留下的 0 字节文件，按"存在即锁定"
+   永远生效，AutoDetect 一直 `[MANUAL] skip` 不改 `proxy_mode`；16:17~16:18 短暂出现
+   `proxy_mode=direct` 时 `Watch-Quota` 又按"非 direct 才切桶"跳过额度错误，形成死锁。
+2. **`Get-NextBucket` 的 pass 2 形同虚设**：循环写成 `$pass -le 2` 才检查台账，导致 pass 1
+   和 pass 2 条件完全相同；被台账挡住但身份正常的桶永远不会在 pass 2 被重试，程序直接落到
+   pass 3 放行**身份不明**的 `us`。并且 `Get-AbortCooldown` 把被台账挡住/身份不明的桶也算成
+   "还有没试过的候选"，退化成 30s 短冷却空转。
+3. **直连腿的 route 记录不挡 shim 兜底**：`direct_fallback_allowed()` 原先只查 `quota` 类
+   台账，直连不可达/复探失败留下的 `route` 记录挡不住兜底，链路故障仍会被伪装成额度错误。
+4. **直连腿的 route 复探走错路径**：`Invoke-DueRouteRecheck` 对所有成员都按隧道端口处理，
+   `direct-v4` 的 `port=0` 被拿去 `Ensure-HkTunnel`，route 记录永远清不掉。
+5. **当前桶已有 route 记录时自愈/自救被短路**：`Update-FromTunnelFail` 见到未过期 route 就直接
+   `continue`，既不重复自愈也不调用 `Invoke-SwitchAfterDeadTunnel`，当前桶只能干等复探。
+
+另外，热点下 `proxy_mode=direct` 全直连会让额度主机也走没有额度的直连出口，而 `proxy` 又让
+普通网站全走 30 路 mux 隧道并触发心跳；`aliyun` 只有 1 个出口，心跳仍按 30 路并发打它。
+
+**修法**：
+
+1. **热点 `quota` 模式**（`Proxy-Shim.py`、`Set-OpencodeProxy.ps1`）：
+   `proxy_mode` 新增 `quota`（`CFST_HOTSPOT_MODE` 默认 `quota`，`direct` 恢复旧行为）——
+   只有额度主机（`opencode.ai` 及子域）走隧道并沿用原有健康门控/熔断/台账；
+   其余主机直接 `quota->direct`，不做门控、不探针、不付首字节预算。`Keep-Mux-Alive` 仅在
+   `proxy_mode=proxy` 时运行（`quota`/`direct` 都暂停心跳）。
+2. **选桶三阶段与冷却**：`Get-NextBucket` pass 1 跳过台账挡住 + 身份不明；pass 2 忽略台账但仍
+   守身份闸门；pass 3 才允许身份不明并告警。`Get-AbortCooldown` 只统计真正可当候选的桶
+   （排除跳过/本轮失败/台账未过期/身份不明）。
+3. **台账与兜底一致**：`direct_fallback_allowed()` 对任何未过期台账记录（quota 或 route）都
+   挡住直连兜底；`Set-QuotaLedger` 查共用出口只读缓存，不再同步 curl 拖死主循环。
+4. **直连腿复探复用可达性检查**：抽出 `Invoke-DirectLegRecheck`，`quota` 与 `route` 两类
+   `direct-v*` 记录都先 curl 检查，成功即撤销；无端口可 Ensure。
+5. **route 记录不再阻断自救**：当前桶已有未过期 route 记录时跳过重复 Ensure，但仍按 300s
+   节流调用 `Invoke-SwitchAfterDeadTunnel` 尝试换到可用桶。
+6. **锁 TTL**：`Set-OpencodeProxy.ps1 -Action Lock -Mode proxy|direct|quota [-TtlMinutes N]`
+   把到期 epoch（0=永久）写入 `data\proxy_manual`；`-Action Unlock` 删锁并立刻 AutoDetect。
+   `Watch-OpencodeProxy.ps1` 每轮检查到期并自动删锁、触发一次 `lock-expired` AutoDetect；
+   `Status` 同时显示热点模式与锁状态。
+7. **热点偏好桶**：`Watch-Quota.ps1` 新增 `CFST_HOTSPOT_PREFER_BUCKET`（默认 `aliyun`，
+   显式留空禁用），`quota` 模式下对齐到该桶（须身份 OK、未入台账、端口监听、出口可达）；
+   回到 `proxy` 时若仍停在该桶则让位给更高优先级的可用桶。
+8. **心跳并发按出口边数封顶**（`Keep-Mux-Alive.ps1`）：`min($Concurrency, max(2, edge_count))`，
+   `edge_count` 读 `data\egress_pool.json`（退回节点 IP 数），单出口桶不再被 30 路打满，
+   本轮分母仍随实际并发 `$roundConc` 走。
+
+**教训**：
+
+- 任何"存在即锁定"的逃逸口都必须有到期语义，否则一次排障会变成永久状态；
+- 多阶段回退循环里"某一阶段跳过条件与前阶段完全相同"是静默 bug，测试要断言每个 pass 的职责；
+- 台账的 `kind` 只要代表"这条出口当前不可用"，所有消费方都应统一按未过期记录判断；
+- 异常/无端口成员必须先分类再走专用复探路径，不能让通用路径拿 0 端口去操作隧道。

@@ -99,6 +99,26 @@ function Get-IntEnv([string]$Name, [int]$Default) {
   return $Default
 }
 
+function Get-HotspotPreferBucket {
+  # 热点模式（proxy_mode=quota）优先对齐的额度桶。
+  # 约定：环境变量或 .env 未设置 -> 默认 aliyun；显式设为空 -> 禁用（返回 ''）。
+  $name = 'CFST_HOTSPOT_PREFER_BUCKET'
+  $raw = [Environment]::GetEnvironmentVariable($name)
+  if ($null -ne $raw) { return ('' + $raw).Trim().ToLower() }
+  try {
+    if (Test-Path $envFile) {
+      foreach ($line in [System.IO.File]::ReadAllLines($envFile, [Text.Encoding]::UTF8)) {
+        $t = $line.Trim()
+        if (-not $t -or $t.StartsWith('#')) { continue }
+        $i = $t.IndexOf('=')
+        if ($i -lt 0) { continue }
+        if ($t.Substring(0, $i).Trim() -eq $name) { return $t.Substring($i + 1).Trim().ToLower() }
+      }
+    }
+  } catch { }
+  return 'aliyun'
+}
+
 # ---- 参数 ----
 $Interval = Get-IntEnv 'CFST_QUOTA_WATCH_INTERVAL' 30
 $ProbeTimeout = Get-IntEnv 'CFST_QUOTA_PROBE_TIMEOUT' 120
@@ -207,6 +227,13 @@ if (-not [string]::IsNullOrWhiteSpace($env:CFST_QUOTA_SKIP_BUCKETS)) {
     ForEach-Object { $_.Trim().ToLower() } |
     Where-Object { $_ } |
     Where-Object { $BucketOrder -contains $_ })
+}
+
+# 热点偏好桶（2026-12-25）：默认 aliyun，显式空值禁用；不在当前出口池里等同禁用。
+$HotspotPrefer = Get-HotspotPreferBucket
+if ($HotspotPrefer -and ($BucketOrder -notcontains $HotspotPrefer)) {
+  Write-Host ("[WARN] CFST_HOTSPOT_PREFER_BUCKET={0} 不在当前出口池（{1}），热点偏好已禁用" -f $HotspotPrefer, ($BucketOrder -join ' / '))
+  $HotspotPrefer = ''
 }
 
 function Get-ActiveBucket {
@@ -447,7 +474,11 @@ function Set-QuotaLedger($st, [string]$Member, [string]$Reason, [long]$Now, [swi
   if ($eg) {
     foreach ($peer in $BucketOrder) {
       if ($peer -eq $Member) { continue }
-      $pe = Get-KnownEgress $peer
+      # 只查已有缓存（池快照 / 本进程探过的），绝不在这里对未缓存的 peer 同步 curl——
+      # 记一次台账最多可能连带 3 个 peer × 2 次 10s 探测，会把主循环直接拖死。
+      $pe = ''
+      if ($BucketEgress.ContainsKey($peer)) { $pe = [string]$BucketEgress[$peer] }
+      elseif ($script:EgressLive -and $script:EgressLive.ContainsKey($peer)) { $pe = [string]$script:EgressLive[$peer] }
       if (-not $pe) { continue }
       if ($pe -eq $eg) {
         Set-LedgerEntry $st $peer 'quota' "与 $Member 共用出口 $eg" $Now | Out-Null
@@ -558,7 +589,10 @@ function Get-NextBucket([string]$Current, [hashtable]$Skip, $Ledger, [long]$Now)
       if ($cand -eq $Current) { continue }
       if ($SkipBuckets -contains $cand) { continue }
       if ($Skip -and $Skip.ContainsKey($cand)) { continue }
-      if ($pass -le 2 -and (Test-LedgerBlocked $Ledger $cand $Now)) { continue }
+      # pass 1：台账挡住就跳过；pass 2：忽略台账、但仍守身份闸门；
+      # pass 3：才允许身份不明的桶（原 `$pass -le 2` 让 pass 2 与 pass 1 完全一样，
+      # 于是"只是被台账挡住"的桶永远等不到 pass 2 的复核，直接落到 pass 3 放行未知身份 us）。
+      if ($pass -eq 1 -and (Test-LedgerBlocked $Ledger $cand $Now)) { continue }
       $idn = Test-BucketIdentity $cand
       if (-not $idn.Ok) {
         if ($pass -lt 3) {
@@ -576,16 +610,24 @@ function Get-NextBucket([string]$Current, [hashtable]$Skip, $Ledger, [long]$Now)
 }
 
 # 冷却时长：本轮还有没试过的桶 -> 30s 短冷却尽快轮到它；全试过了 -> 600s 长冷却等额度刷新。
-# 只统计"还能用"的桶（排除跳过名单），否则 us 被排除后会误以为还有候选、一直用 30s 短冷却空转。
+# 只统计"真的还能当候选"的桶：排除跳过名单、本轮失败过、台账未过期、身份不明的；
+# 否则台账锁住的桶/身份不明的 us 会让守护误以为还有候选，一直用 30s 短冷却空转。
 function Get-AbortCooldown {
-  $untried = @($BucketOrder | Where-Object { ($script:failedBuckets -eq $null) -or (-not $script:failedBuckets.ContainsKey($_)) }).Count
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $untried = @($BucketOrder | Where-Object {
+    ($SkipBuckets -notcontains $_) -and
+    (-not $script:failedBuckets -or -not $script:failedBuckets.ContainsKey($_)) -and
+    (-not (Test-LedgerBlocked $ledger $_ $now)) -and
+    (Test-BucketIdentity $_).Ok
+  }).Count
   $usable = @($BucketOrder | Where-Object { $SkipBuckets -notcontains $_ }).Count
   if ($untried -gt 1 -and $usable -gt 1) { return 30 }
   return $CooldownSec
 }
 
 function Test-TunnelInUse {
-  # 只有明确 direct 才不动手。读不到按"在用"处理（宁可多试一次，也别让额度守护静默失效）。
+  # 只有明确 direct 才不动手；quota（热点：仅额度主机走隧道）仍要守住额度切换，
+  # 所以这里保持"非 direct 就算在用"。读不到按"在用"处理（宁可多试一次，也别静默失效）。
   try {
     if (-not (Test-Path $modeFile)) { return $true }
     return (([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower() -ne 'direct')
@@ -711,7 +753,7 @@ function Get-ShimPathSince([datetime]$Since, [string]$Bucket) {
     $lines = Get-Content $shimLogFile -Encoding UTF8 -Tail 1200 -ErrorAction SilentlyContinue
     $tunnelTry = 0        # 出现过 [proxy] 尝试的连接数
     $toDirect = 0         # 其中"最终改道直连"的连接数（要从前一项里扣掉）
-    $directOnly = 0       # 一开始就没走隧道的直连（[gate->direct] / [break->direct] / [direct]）
+    $directOnly = 0       # 一开始就没走隧道的直连（[gate->direct] / [break->direct] / [direct] / [quota->direct]）
     foreach ($l in $lines) {
       if ($l -notmatch 'opencode\.ai:443') { continue }
       $m = [regex]::Match($l, '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
@@ -728,7 +770,7 @@ function Get-ShimPathSince([datetime]$Since, [string]$Bucket) {
         continue
       }
       if ($l -match '\[NO-EGRESS\]') { $r.refused += 1; continue }
-      if ($l -match '\[gate->direct\]|\[break->direct\]|\[direct\]|\[fallback->direct\]') {
+      if ($l -match '\[gate->direct\]|\[break->direct\]|\[direct\]|\[fallback->direct\]|\[quota->direct\]') {
         $directOnly += 1
         $mm = [regex]::Match($l, 'member=(direct-v[46])')
         if ($mm.Success -and ($r.members -notcontains $mm.Groups[1].Value)) { $r.members += $mm.Groups[1].Value }
@@ -908,6 +950,7 @@ if ($Status) {
   Write-Host ("当前出口 : {0}  出口IP={1}  隧道口={2}" -f $cur, (Get-BucketEgress $cur), $BucketPorts[$cur])
   Write-Host ("池来源   : {0}" -f $(if ($script:PoolGen -gt 0) { "egress_pool.json gen=$($script:PoolGen)（$($script:PoolAgeSec)s 前）" } else { '（池不可用，退回 .env 推导）' }))
   Write-Host ("轮换顺序 : {0}" -f ($BucketOrder -join ' -> '))
+  Write-Host ("热点偏好 : {0}" -f $(if ($HotspotPrefer) { '{0}（proxy_mode=quota 时对齐；回 proxy 时让位给更高优先级桶）' -f $HotspotPrefer } else { '(已禁用)' }))
   foreach ($b in $BucketOrder) {
     $idn = Test-BucketIdentity $b
     $mark = if ($idn.Ok) { '身份OK ' } else { '身份不明' }
@@ -1055,8 +1098,35 @@ if ($ledger.entries.Count) {
 # 才有意义；而 shim 是按 data\quota_active 逐连接选出口的，所以复探必须真的把出口切过去。
 # ---------------------------------------------------------------------------
 
+# 直连腿（direct-v4 / direct-v6）的复探：quota 与 route 两类记录共用同一条路径。
+# 不能靠"发一条模型请求"复探直连腿：proxy_mode=proxy 时 shim 根本不会把请求交给直连，
+# 探测本身也就测不到那条出口的额度状态。所以这里只验证**可达性**并撤销记录，
+# 额度状态交给下一次"来自直连出口的额度错误"重新学习——最多多误伤一次请求，
+# 换来的是不需要在 .env 里人工写死 direct/us（docs\bugs.md #18）。
+function Invoke-DirectLegRecheck([string]$Member, $Ledger, [long]$Now) {
+  $fam = if ($Member -eq 'direct-v6') { '-6' } else { '-4' }
+  $code = ''
+  try {
+    $code = (& curl.exe -sS $fam --noproxy '*' -o NUL -w '%{http_code}' --max-time 10 https://opencode.ai/ 2>&1)
+  } catch { }
+  if ("$code" -match '^[23]') {
+    $kind = ''
+    if ($Ledger.entries.ContainsKey($Member)) { $kind = ('' + $Ledger.entries[$Member].kind).ToLower() }
+    Clear-LedgerEntry $Ledger $Member $Now | Out-Null
+    Write-Log ("[RECHECK] {0} 直连腿可达（HTTP {1}）→ 撤销 {2} 记录；额度状态由下一次真实错误重新学习" -f $Member, $code, $(if ($kind) { $kind } else { '台账' }))
+  } else {
+    Bump-LedgerEntry $Ledger $Member $Now
+    Write-Log ("[RECHECK] {0} 仍不可达（curl={1}）→ 保持屏蔽，阶梯 -> step={2}" -f $Member, $code, [int]$Ledger.entries[$Member].step)
+  }
+}
+
 # route 记录复探：先看端口，没监听就自愈（HK）；仍不通才把阶梯往后推。
+# 直连腿没有隧道端口，必须走可达性检查，否则会拿 port=0 去 Ensure-HkTunnel 并永远清不掉。
 function Invoke-DueRouteRecheck([string]$Member, $Ledger, [long]$Now) {
+  if ($Member -like 'direct-v*') {
+    Invoke-DirectLegRecheck $Member $Ledger $Now
+    return
+  }
   $port = [int]$BucketPorts[$Member]
   if (-not (Test-PortListening $port)) {
     if ($Member -ne 'us') { Ensure-HkTunnel $Member | Out-Null; Start-Sleep -Seconds 2 }
@@ -1079,28 +1149,13 @@ function Invoke-DueRouteRecheck([string]$Member, $Ledger, [long]$Now) {
 # quota 记录复探：花 1 次请求；成功即删记录并存一个"恢复样本"（用于学出重置时刻）。
 function Invoke-DueQuotaRecheck([string]$Member, $Ledger, [long]$Now) {
   # ---- 直连腿的复探走另一条路 ----
-  # 不能靠"发一条模型请求"复探直连腿：proxy_mode=proxy 时 shim 根本不会把请求交给直连，
-  # 探测本身也就测不到那条出口的额度状态。所以这里只验证**可达性**并撤销记录，
-  # 额度状态交给下一次"来自直连出口的额度错误"重新学习——最多多误伤一次请求，
-  # 换来的是不需要在 .env 里人工写死 direct/us（docs\bugs.md #18）。
   if ($Member -like 'direct-v*') {
-    $fam = if ($Member -eq 'direct-v6') { '-6' } else { '-4' }
-    $code = ''
-    try {
-      $code = (& curl.exe -sS $fam --noproxy '*' -o NUL -w '%{http_code}' --max-time 10 https://opencode.ai/ 2>&1)
-    } catch { }
-    if ("$code" -match '^[23]') {
-      Clear-LedgerEntry $Ledger $Member $Now | Out-Null
-      Write-Log ("[RECHECK] {0} 直连腿可达（HTTP {1}）→ 撤销 quota 记录；额度状态由下一次真实错误重新学习" -f $Member, $code)
-    } else {
-      Bump-LedgerEntry $Ledger $Member $Now
-      Write-Log ("[RECHECK] {0} 仍不可达（curl={1}）→ 保持屏蔽，阶梯 -> step={2}" -f $Member, $code, [int]$Ledger.entries[$Member].step)
-    }
+    Invoke-DirectLegRecheck $Member $Ledger $Now
     return
   }
 
   if (-not (Test-TunnelInUse)) {
-    Write-Log '[RECHECK] proxy_mode 不是 proxy（隧道没在用）→ 跳过额度复探，不浪费请求'
+    Write-Log '[RECHECK] proxy_mode=direct（隧道没在用）→ 跳过额度复探，不浪费请求'
     return
   }
   $port = [int]$BucketPorts[$Member]
@@ -1227,6 +1282,93 @@ function Invoke-SwitchAfterDeadTunnel([string]$Dead, $Ledger, [long]$Now) {
   return $true
 }
 
+# ============================================================================
+# 热点/校园模式偏好桶（2026-12-25，docs\bugs.md #23）
+# ============================================================================
+# proxy_mode=quota（热点/非校园）：只有额度主机走隧道，对齐到 CFST_HOTSPOT_PREFER_BUCKET
+#   （默认 aliyun）——单跳稳定，不需要校园网的 mux 心跳；要求偏好桶身份 OK、未被台账
+#   挡住、端口在监听且出口可达，否则维持当前桶。
+# proxy_mode=proxy（回到校园）：如果当前还停在热点偏好桶上，自动切回顺序更靠前的可用桶，
+#   避免一直粘在 aliyun 上；手动切到其它桶不动。
+$script:lastHotspotTry = [datetime]::MinValue
+$script:lastHotspotNote = [datetime]::MinValue
+function Write-HotspotNote([string]$Msg) {
+  if (((Get-Date) - $script:lastHotspotNote).TotalSeconds -ge 600) {
+    $script:lastHotspotNote = Get-Date
+    Write-Log $Msg
+  }
+}
+
+function Invoke-HotspotPreference($Ledger) {
+  $m = ''
+  try {
+    if (Test-Path $modeFile) { $m = ([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower() }
+  } catch { }
+  if (-not $HotspotPrefer) { return $false }
+  $cur = Get-ActiveBucket
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  if ($m -eq 'quota') {
+    if ($cur -eq $HotspotPrefer) { return $false }
+    if (((Get-Date) - $script:lastHotspotTry).TotalSeconds -lt 120) { return $false }
+    $script:lastHotspotTry = Get-Date
+    if ($SkipBuckets -contains $HotspotPrefer) { return $false }
+    if (Test-LedgerBlocked $Ledger $HotspotPrefer $now) { return $false }
+    if (-not (Test-BucketIdentity $HotspotPrefer).Ok) { return $false }
+    $port = [int]$BucketPorts[$HotspotPrefer]
+    if (-not $port) { return $false }
+    if (-not (Test-PortListening $port)) {
+      if ($HotspotPrefer -ne 'us') { Ensure-HkTunnel $HotspotPrefer | Out-Null; Start-Sleep -Seconds 2 }
+      if (-not (Test-PortListening $port)) {
+        Write-HotspotNote ("[HOTSPOT] 偏好桶 {0} 隧道口 {1} 未监听 → 暂不切换（当前 {2}）" -f $HotspotPrefer, $port, $cur)
+        return $false
+      }
+    }
+    if (-not (Get-BucketEgress $HotspotPrefer)) {
+      Write-HotspotNote ("[HOTSPOT] 偏好桶 {0} 出口不可达 → 暂不切换（当前 {1}）" -f $HotspotPrefer, $cur)
+      return $false
+    }
+    Set-ActiveBucket $HotspotPrefer
+    $script:lastBucketObserved = $HotspotPrefer
+    $script:lastSwitchAt = Get-Date
+    $script:failedBuckets.Clear()
+    Write-Log ("[HOTSPOT] proxy_mode=quota → 对齐热点偏好桶 {0}（出口可达，端口 {1}），原桶 {2}" -f $HotspotPrefer, $port, $cur)
+    Invoke-ShimRecycle "热点模式对齐到 $HotspotPrefer" | Out-Null
+    return $true
+  }
+  if ($m -eq 'proxy') {
+    if ($cur -ne $HotspotPrefer) { return $false }
+    $idx = [Array]::IndexOf($BucketOrder, $cur)
+    if ($idx -le 0) { return $false }
+    $target = $null
+    for ($i = 0; $i -lt $idx; $i++) {
+      $cand = $BucketOrder[$i]
+      if ($SkipBuckets -contains $cand) { continue }
+      if (Test-LedgerBlocked $Ledger $cand $now) { continue }
+      if (-not (Test-BucketIdentity $cand).Ok) { continue }
+      $cport = [int]$BucketPorts[$cand]
+      if (-not $cport) { continue }
+      if (-not (Test-PortListening $cport)) {
+        if ($cand -ne 'us') { Ensure-HkTunnel $cand | Out-Null; Start-Sleep -Seconds 2 }
+        if (-not (Test-PortListening $cport)) { continue }
+      }
+      $target = $cand
+      break
+    }
+    if (-not $target) {
+      Write-HotspotNote ("[CAMPUS] proxy_mode=proxy，但当前桶 {0} 之前没有可用桶（台账/身份/端口）→ 暂留 {0}" -f $cur)
+      return $false
+    }
+    Set-ActiveBucket $target
+    $script:lastBucketObserved = $target
+    $script:lastSwitchAt = Get-Date
+    $script:failedBuckets.Clear()
+    Write-Log ("[CAMPUS] proxy_mode=proxy → 离开热点偏好桶 {0}，切回更高优先级可用桶 {1}" -f $cur, $target)
+    Invoke-ShimRecycle "回校园切回 $target" | Out-Null
+    return $true
+  }
+  return $false
+}
+
 # 消费 shim 写的隧道失效信号，把"路断了"尽早变成 route 判定，而不是等用户看到额度文案。
 # 关键纪律：**这里绝不记 quota**。能拿到额度文案说明请求确实到达了网关（实测 -4 直连
 # opencode.ai = 200/2.05s），那是"那个出口没额度"，与隧道无关——把两类混起来正是
@@ -1255,7 +1397,12 @@ function Update-FromTunnelFail {
       if ([int]$count[$b] -lt $TunnelFailTrigger) { continue }
       if ($b -ne $active) { continue }   # 切桶之后旧桶的信号已是历史噪声
       if ($ledger.entries.ContainsKey($b) -and ('' + $ledger.entries[$b].kind) -eq 'route' -and
-          [long]$ledger.entries[$b].until -gt $now) { continue }
+          [long]$ledger.entries[$b].until -gt $now) {
+        # 当前桶已有未过期的 route 记录：不重复自愈（每 30s 重跑 Ensure 只会刷日志），
+        # 但仍要尝试换到下一个可用桶（内部 300s 节流）；否则当前桶坏掉只能干等复探。
+        Invoke-SwitchAfterDeadTunnel $b $ledger $now | Out-Null
+        continue
+      }
       Write-Log ("[TRIGGER] 隧道不可达（非额度）：{0} 在 {1}s 窗口内失效 {2} 次 → 先自愈再判定" -f $b, $TunnelFailWindowSec, $count[$b])
       $healed = Invoke-TunnelHeal $b $ledger $now
       if (-not $healed) { Invoke-SwitchAfterDeadTunnel $b $ledger $now | Out-Null }
@@ -1279,6 +1426,8 @@ try {
         }
       }
     } catch { }
+    # 热点/校园模式偏好桶（quota 对齐偏好桶；回 proxy 时离开偏好桶）
+    Invoke-HotspotPreference $ledger | Out-Null
     $delta = Read-LogDelta -Path $OpenCodeLog -Offset $offset -Pending $pending
     $offset = $delta.Offset
     $pending = $delta.Pending

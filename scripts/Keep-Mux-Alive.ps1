@@ -283,8 +283,9 @@ Write-TunnelHealth 0 0 0 'paused' 'us'
 # 守卫二（2026-11-08）：即便挂着 mux 配置，**人在手机热点上也不该心跳**。
 # 心跳的唯一意义是骗过校园网的"每 IP TLS 握手次数"计数，热点没有这种 DPI，
 # 跑起来只是约 5 req/s 的手机流量 + 换血后固定的 30 次握手。
-# 判据 = data\proxy_mode（守护进程按 SSID 维护）：proxy=该走隧道（校园）→ 心跳；
-# direct=该直连（热点等）→ 停。注意这个判据与"挂哪个节点"无关，纯粹看隧道有没有在用。
+# 判据 = data\proxy_mode（守护进程按 SSID 维护）：proxy=全部走隧道（校园）→ 心跳；
+# quota/direct=非校园热点（quota 仅额度主机走隧道，普通主机直连）→ 停。注意这个判据与
+# "挂哪个节点"无关，纯粹看校园 DPI 的 30 路 mux 心跳有没有必要。
 # 顺带好处：热点下也跳过配置漂移重载，不会在你正常上网时重启 v2rayN；
 # 回校园后 mode 变 proxy，下一轮复查就自动恢复心跳并补上重载。
 $modeFile = Join-Path $ProjectRoot 'data\proxy_mode'
@@ -332,12 +333,13 @@ function Test-MuxProfileActive {
 
 function Test-TunnelInUse {
   # 读 data\proxy_mode（Set-OpencodeProxy.ps1 / Watch-OpencodeProxy.ps1 维护）。
-  # 只有明确写着 direct 才算"隧道没在用"；读不到 / 内容异常一律当 proxy 处理——
-  # 和守卫一同样的取向：宁可多跑（浪费点流量），也不要静默停摆让校园网失去保护。
+  # 只有明确写着 proxy 才算"隧道在用"：热点下 direct 和 quota 都不需要 30 路 mux 心跳
+  # （quota 只让额度主机走隧道，普通主机直连；30 路心跳在热点上只是白烧流量）。
+  # 读不到 / 内容异常一律当 proxy 处理——宁可多跑，也不要静默停摆让校园网失去保护。
   try {
     if (-not (Test-Path $modeFile)) { return $true }
     $m = ([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower()
-    return ($m -ne 'direct')
+    return ($m -eq 'proxy')
   } catch { return $true }
 }
 
@@ -376,6 +378,39 @@ function Get-HkNodeIps([string]$Bucket) {
 function Get-NodeIpsForBucket([string]$Bucket) {
   if ($Bucket -eq 'us') { return Get-NodeIps }
   return Get-HkNodeIps $Bucket
+}
+
+# 该桶的出口边数（Gen-Sub 写进 data\egress_pool.json 的 edge_count；池读不到退回节点 IP 数）。
+# 并发必须按边数封顶：aliyun 只有 1 个出口（edge_count=1），30 路并发只是把同一出口打满；
+# 校园 us/hk-a/hk-b 是 30 个边，保持 30 路不变。
+function Get-BucketEdgeCount([string]$Bucket) {
+  $poolFile = Join-Path $ProjectRoot 'data\egress_pool.json'
+  try {
+    if (Test-Path $poolFile) {
+      $pj = [System.IO.File]::ReadAllText($poolFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+      foreach ($m in @($pj.members)) {
+        if (('' + $m.id).ToLower() -ne $Bucket) { continue }
+        $ec = 0
+        if ([int]::TryParse(('' + $m.edge_count), [ref]$ec) -and $ec -gt 0) { return $ec }
+      }
+    }
+  } catch { }
+  $ips = @(Get-NodeIpsForBucket $Bucket)
+  if ($ips.Count -gt 0) { return $ips.Count }
+  return 0
+}
+
+# 本轮实际并发：在爬坡值基础上按出口边数封顶（见 Get-BucketEdgeCount）。
+# 单出口 aliyun 只留 2 路最小健康样本；池/节点都读不到时不封顶，保持原并发。
+function Get-BucketConcurrency([int]$Base, [string]$Bucket) {
+  $n = $Base
+  $edgeCount = Get-BucketEdgeCount $Bucket
+  if ($edgeCount -gt 0) {
+    $edgeCap = [Math]::Min($Concurrency, [Math]::Max(2, $edgeCount))
+    if ($n -gt $edgeCap) { $n = $edgeCap }
+  }
+  if ($n -lt 1) { $n = 1 }
+  return $n
 }
 
 # 只认命令行里带 xray_hk_config.json 的 xray 实例，绝不误伤 v2rayN 的内核（它跑 config.json）
@@ -507,8 +542,10 @@ while ($true) {
           Write-Host "[PAUSE] v2rayN 当前配置不是 CFST-AUTO-mux（切到别的节点了），心跳暂停，每 60s 复查"
           Write-Health "[PAUSE] 当前配置不是 mux，心跳暂停（不白烧当前节点的流量）"
         } else {
-          Write-Host "[PAUSE] 当前网络不需要隧道（proxy_mode=direct，多半是手机热点），心跳暂停，每 60s 复查"
-          Write-Health "[PAUSE] proxy_mode=direct（隧道未使用，如手机热点），心跳暂停（省流量、省握手）"
+          $modeNow = ''
+          try { $modeNow = ([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower() } catch { }
+          Write-Host "[PAUSE] 当前网络不需要 30 路 mux 心跳（proxy_mode=$modeNow，热点 direct/quota），心跳暂停，每 60s 复查"
+          Write-Health "[PAUSE] proxy_mode=$modeNow（非 proxy：热点直连/仅额度主机走隧道），心跳暂停（省流量、省握手）"
         }
         $pausedReason = $pauseReason
       }
@@ -585,9 +622,9 @@ while ($true) {
   }
 
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  # 本轮并发数（爬坡期 < $Concurrency）。分母必须跟着它走，否则 8 路成功会被写成 8/30，
-  # shim 的门控当场把好隧道判成坏的。
-  $roundConc = Get-RoundConcurrency
+  # 本轮并发数（爬坡期 < $Concurrency，且按出口边数封顶，见 Get-BucketConcurrency）。
+  # 分母必须跟着它走，否则 8 路成功会被写成 8/30，shim 的门控当场把好隧道判成坏的。
+  $roundConc = Get-BucketConcurrency (Get-RoundConcurrency) $bucket
   $proc = Start-Process -FilePath $curl -ArgumentList (Get-RoundArgs $round $roundConc) `
     -WindowStyle Hidden -PassThru -RedirectStandardOutput $codeFile
   # 轮内持续采样连接指纹：既能数出实时会话数，也能发现"会话被重建"

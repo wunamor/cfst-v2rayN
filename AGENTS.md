@@ -43,13 +43,13 @@ CFST/
 | Ping | `scripts\Ping-IP.ps1` | TUN 守卫 + 毒瘤网段过滤 + cfst 测速 + burned 冷却池轮换 | [→](docs/modules.md#scriptsping-ipps1) |
 | Gen-Sub | `scripts\Gen-Sub.ps1` | 生成 `v2rayN_sub.txt`、整包 mux `v2rayN_mux.txt`、香港双桶 + 阿里云桶配置 | [→](docs/modules.md#scriptsgen-subps1) |
 | Check-Node-Life | `scripts\Check-Node-Life.ps1` | 存活台账（**纯 TCP，看不见软封锁**） | [→](docs/modules.md#scriptscheck-node-lifeps1) |
-| Keep-Mux-Alive | `scripts\Keep-Mux-Alive.ps1` | 30 路心跳保活，让每个 CF IP 只握 1 次手 | [→](docs/modules.md#scriptskeep-mux-aliveps1) |
+| Keep-Mux-Alive | `scripts\Keep-Mux-Alive.ps1` | 心跳保活（仅 `proxy` 模式；并发按出口边数封顶），让每个 CF IP 只握 1 次手 | [→](docs/modules.md#scriptskeep-mux-aliveps1) |
 | Reload-Core | `scripts\Reload-Core.ps1` | 订阅更新后内核没换 IP 时提权重启 v2rayN | [→](docs/modules.md#scriptsreload-coreps1) |
-| Set-OpencodeProxy | `scripts\Set-OpencodeProxy.ps1` | 判网络身份，写 `data\proxy_mode` 一行 | [→](docs/modules.md#scriptsset-opencodeproxyps1) |
-| Watch-OpencodeProxy | `scripts\Watch-OpencodeProxy.ps1` | 网络一变重新判断 + 每轮功能探针 shim | [→](docs/modules.md#scriptswatch-opencodeproxyps1) |
-| Proxy-Shim | `scripts\Proxy-Shim.py` | 本地 HTTP 代理，逐连接决定直连/隧道/额度桶；三道闸 | [→](docs/modules.md#scriptsproxy-shimpy) |
+| Set-OpencodeProxy | `scripts\Set-OpencodeProxy.ps1` | 判网络身份，写 `data\proxy_mode` 一行（含热点 `quota`）；Lock/Unlock（TTL） | [→](docs/modules.md#scriptsset-opencodeproxyps1) |
+| Watch-OpencodeProxy | `scripts\Watch-OpencodeProxy.ps1` | 网络一变重新判断 + 每轮功能探针 shim + 锁到期自动恢复 | [→](docs/modules.md#scriptswatch-opencodeproxyps1) |
+| Proxy-Shim | `scripts\Proxy-Shim.py` | 本地 HTTP 代理，逐连接决定直连/隧道/热点 `quota`/额度桶；三道闸 | [→](docs/modules.md#scriptsproxy-shimpy) |
 | Start-TunnelHK | `scripts\Start-TunnelHK.ps1` | 香港双桶 + 阿里云桶独立 xray（10818/10828/10838） | [→](docs/modules.md#scriptsstart-tunnelhkps1) |
-| Watch-Quota | `scripts\Watch-Quota.ps1` | 额度耗尽换源 IP（写 `data\quota_active`）并探针自证 | [→](docs/modules.md#scriptswatch-quotaps1) |
+| Watch-Quota | `scripts\Watch-Quota.ps1` | 额度耗尽换源 IP（写 `data\quota_active`）并探针自证；热点偏好桶对齐 | [→](docs/modules.md#scriptswatch-quotaps1) |
 | 本地 HTTP 守护 | 根 `Start-Server.vbs` | 只绑 127.0.0.1，供 v2rayN 拉订阅 | [→](docs/modules.md#本地-http-守护start-servervbs) |
 
 ## 铁律（违反一条就会静默产出坏结果）
@@ -76,12 +76,12 @@ CFST/
 | 隧道能不能用（真实可用性） | `data\mux_health.log` 的 `ok=30/30` + `newconn`；`data\tunnel_health` 快照 |
 | 握手次数是否被摁住 | `newconn`（稳态必须为 0） |
 | 整段是否被硬黑洞 | `data\node_life.csv`（只测 TCP） |
-| opencode 请求走了哪条路 | `data\shim_proxy.log` 的 `[proxy]` / `[gate->direct]` / `[FIRSTBYTE-*]` / `bucket=` / `local=` |
+| opencode 请求走了哪条路 | `data\shim_proxy.log` 的 `[proxy]` / `[quota->direct]` / `[gate->direct]` / `[FIRSTBYTE-*]` / `bucket=` / `local=` |
 | 当前额度桶 / 出口池 | `data\quota_active`（一行）+ `data\egress_pool.json`（成员、端口、egress IP、colo、generation） |
 | 某个出口是否已被判定耗尽 | `data\egress_ledger`（`E|member|kind|until|step|…`，`kind=quota/route`），或 `Watch-Quota.ps1 -Status` |
 | 链路故障 vs 额度故障的区分证据 | `data\tunnel_fail`（shim 写）+ `data\shim_proxy.log` 的 `[NO-EGRESS]` / `[HEAL]` / `[RECHECK]` / `member=` |
 | 本地 xray 隧道（HK/阿里云）是否与配置一致 | `powershell -File scripts\Start-TunnelHK.ps1 -Check`；`-Ensure` 会报 `[SKIP]`（一致）或 `[ENSURE] …`（内容变了） |
-| 额度守护状态 / 每桶出口身份 | `powershell -File scripts\Watch-Quota.ps1 -Status`（人工切桶 `-SwitchBucket`、清台账 `-Clear`） |
+| 额度守护状态 / 每桶出口身份 / 热点偏好桶 | `powershell -File scripts\Watch-Quota.ps1 -Status`（人工切桶 `-SwitchBucket`、清台账 `-Clear`） |
 | opencode 代理状态 | `powershell -File scripts\Set-OpencodeProxy.ps1 -Action Status -Probe` |
 | 心跳进程是否活着 | `Get-CimInstance Win32_Process -Filter "Name='powershell.exe'"` 找 `Keep-Mux-Alive`；崩溃原因看 `data\keepalive_crash.log`，看护重启记录看 `data\keepalive_restart.state` |
 | 订阅有没有真正生效 | 对比 `guiConfigs\*.json` / `binConfigs\config.json` / `data\surviving_ips.txt` 的 IP 集合与 mtime |
