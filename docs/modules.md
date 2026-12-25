@@ -19,8 +19,9 @@
 | Start-TunnelHK | `scripts\Start-TunnelHK.ps1` | 香港双桶 + 阿里云桶的独立 xray 实例（10818/10828/10838） |
 | Watch-Quota | `scripts\Watch-Quota.ps1` | 额度耗尽自动换源 IP（写 `data\quota_active`）并探针自证；热点偏好桶对齐 |
 | 本地 HTTP 守护 | 根 `Start-Server.vbs` | 只绑回环，供 v2rayN 定时拉取订阅 |
+| 快捷菜单 | 根 `CFST-Menu.cmd` + `scripts\CFST-Menu.ps1` | 双击交互菜单：显示模式/锁/出口桶，切出口、看状态/日志、清台账、锁定/解锁模式 |
 
-目录约定：根目录只放 `Main.ps1`、`cfst.exe`、`Start-*.vbs`、`Reload-Core.vbs`、`AGENTS.md`、`README.md`、`.env*`、`.gitignore`；子脚本统一放 `scripts\`；数据统一放 `data\`；文档放 `docs\`；归档备份放 `archive\`；临时文件放 `temp\opencode\`。
+目录约定：根目录只放 `Main.ps1`、`CFST-Menu.cmd`、`cfst.exe`、`Start-*.vbs`、`Reload-Core.vbs`、`AGENTS.md`、`README.md`、`.env*`、`.gitignore`；子脚本统一放 `scripts\`；数据统一放 `data\`；文档放 `docs\`；归档备份放 `archive\`；临时文件放 `temp\opencode\`。
 
 **路径铁律**：子脚本一律用 `$ProjectRoot = Split-Path $PSScriptRoot -Parent` 定位根目录，**不要**直接用 `$PSScriptRoot` 拼 `data\` 或 `cfst.exe`；Python 脚本同理（用自身路径的父目录推根目录，**别用 `os.path.dirname(__file__)` 当根目录**——那是 `scripts\`）。因此**不要在 `scripts\` 下再套子目录**，否则所有脚本的根目录推导同时失效。
 

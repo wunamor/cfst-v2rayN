@@ -18,6 +18,7 @@ CFST/
 ├── Start-TunnelHK.vbs  # 静默启动额度桶隧道（独立 xray 实例，mixed 10818/10828/10838）
 ├── Start-QuotaWatch.vbs # 静默启动额度守护（opencode 额度耗尽自动切源 IP）
 ├── Reload-Core.vbs     # 由计划任务 CFST-Reload-Core（提权）调用的内核重载入口
+├── CFST-Menu.cmd       # 双击交互式快捷菜单（切出口 / 模式 / 状态 / 台账 / 日志）
 ├── cfst.exe            # CloudflareSpeedTest（第三方，需自行下载，不入库）
 ├── .env                # 私密配置（不入库，见下方"配置"）
 ├── .env.example        # 配置模板
@@ -218,6 +219,8 @@ opencode 的免费模型按**源 IP** 计量。一个源 IP 用完后，把出�
 - **"路断了"不会再说成"没额度"**：`Proxy-Shim.py` 在隧道失败后按 `CFST_QUOTA_DIRECT_FALLBACK`（默认 `auto`）决定是否能兜底直连——台账里所有直连腿有**任何未过期记录（`quota` 或 `route`）**时不再直连，而是快速失败并打 `[NO-EGRESS]`。链路侧失败同时写 `data\tunnel_fail`，让 `Watch-Quota` 先自愈（重载隧道）再判定，见 `docs\bugs.md` #17/#18/#23。
 - **本地 xray 隧道**：`scripts\Start-TunnelHK.ps1` 跑一个独立 xray 实例（`data\xray_hk_config.json`，由 `Gen-Sub.ps1` 生成：香港 2 条 WS path × 30 个 CF 边缘 IP + 阿里云单出口直连，全部开 mux + roundRobin），与 v2rayN 完全隔离——v2rayN 每 30 分钟重载订阅都碰不到 10818/10828/10838。需要检查哪些端口由配置里的 `inbounds` 决定，支持只启用其中一个桶。
 - **心跳跟随当前桶**：`Keep-Mux-Alive.ps1` 只在 `proxy_mode=proxy` 时运行（`quota`/`direct` 暂停），每轮读 `quota_active`，只保活当前桶（us 读 `binConfigs\config.json`；香港桶读 `data\xray_hk_config.json` 的 `HK-A-`/`HK-B-` 前缀；阿里云桶读 `ALIYUN-` 前缀，且心跳只统计 443 端口的连接）。每轮并发还按 `egress_pool.json` 的 `edge_count` 封顶为 `min($Concurrency, max(2, edge_count))`，单出口桶不再被 30 路打满。漂移维护统一走 `Start-TunnelHK.ps1 -Ensure`：**按配置内容哈希**判断（mtime 不算，因为 Gen-Sub 每轮都重写文件），一致就零成本跳过；实例真被重载过才重建指纹表。切换桶时另一个桶空闲，会一次性多付约 30 次握手，这是设计内成本。
+
+- **快捷菜单（2026-12-25）**：双击根目录 **`CFST-Menu.cmd`** 打开交互菜单（脚本 `scripts\CFST-Menu.ps1`）；顶部实时显示 `proxy_mode`、`proxy_manual` 锁（永久/剩余分钟）和 `quota_active`，可快速切出口、查看完整状态与最近 15 条 `shim_proxy.log`、清台账、临时锁定/解锁模式。
 
 三个启动项（`Start-KeepAlive.vbs` / `Start-TunnelHK.vbs` / `Start-QuotaWatch.vbs`）都已放本机启动目录。
 
