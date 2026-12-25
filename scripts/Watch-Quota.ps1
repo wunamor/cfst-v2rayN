@@ -525,8 +525,8 @@ function Set-PrevBucketQuotaLedger($st, [string]$Member, $Pre, [long]$Now) {
 # 把 data\shim_recycle 的序号 +1，通知 shim 断开所有已建立连接（客户端会自动重连）。
 # 为什么需要：shim 逐连接决定出口，切桶后老连接不会自己迁移——探针是新进程所以
 # 看起来"切换成功"，而用户窗口的老连接还钉在旧出口上，继续复用同一个 429。
-# 防抖：10 分钟内最多 3 次，避免真·日额度用完后无限重连。
-function Invoke-ShimRecycle([string]$Reason) {
+# 防抖：10 分钟内最多 3 次，避免真·日额度用完后无限重连；-Force 供人工排障切桶跳过频控。
+function Invoke-ShimRecycle([string]$Reason, [switch]$Force) {
   if (-not $RecycleEnabled) {
     Write-Log '[RECYCLE] 已禁用（CFST_SHIM_RECYCLE=0），跳过回收'
     return $false
@@ -541,7 +541,7 @@ function Invoke-ShimRecycle([string]$Reason) {
         ForEach-Object { [long]$_ } |
         Where-Object { ($now - $_) -le 600 -and ($now - $_) -ge 0 })
     }
-    if ($hist.Count -ge $RecycleMaxPer10Min) {
+    if (-not $Force -and $hist.Count -ge $RecycleMaxPer10Min) {
       Write-Log ("[RECYCLE] 10 分钟内已回收 {0} 次，跳过（{1}）" -f $hist.Count, $Reason)
       return $false
     }
@@ -632,6 +632,18 @@ function Test-TunnelInUse {
     if (-not (Test-Path $modeFile)) { return $true }
     return (([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower() -ne 'direct')
   } catch { return $true }
+}
+
+# 读取并归一化 data\proxy_mode；缺失/异常/非预期值返回 ''。
+# 边沿触发调用方只在拿到有效模式时推进 lastObservedMode，避免一次读失败制造假边沿。
+function Get-ProxyModeNow {
+  try {
+    if (Test-Path $modeFile) {
+      $raw = ([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower()
+      if ($raw -eq 'direct' -or $raw -eq 'proxy' -or $raw -eq 'quota') { return $raw }
+    }
+  } catch { }
+  return ''
 }
 
 # 以下三个函数取代了 2026-12-11 的 Test-HealthTracking 硬跳过：那个守卫在心跳因
@@ -1040,7 +1052,8 @@ if ($SwitchBucket) {
   Set-ActiveBucket $b
   Write-Host ("[SWITCH] data\quota_active = {0}  出口={1}  隧道口={2}" -f $b, $(if ($eg) { $eg } else { '(取不到)' }), $port)
   Write-Log ("[MANUAL] 人工切桶 -> {0}（出口 {1}，身份={2}）" -f $b, $(if ($eg) { $eg } else { '?' }), $(if ($idn.Ok) { 'ok' } else { $idn.Reason }))
-  Invoke-ShimRecycle "人工切桶到 $b" | Out-Null
+  # 人工排障可能连续切桶：跳过 10 分钟 3 次频控，确保每次都让老连接重读新出口。
+  Invoke-ShimRecycle "人工切桶到 $b" -Force | Out-Null
   Write-Host '[SWITCH] 心跳下一轮会跟上新桶并重写 tunnel_health；随后核对 data\shim_proxy.log 的 [proxy] bucket='
   exit 0
 }
@@ -1076,6 +1089,8 @@ $failedBuckets = @{}
 $ledger = Read-Ledger
 try { $script:LedgerMtime = (Get-Item $ledgerFile).LastWriteTime } catch { $script:LedgerMtime = $null }
 $lastBucketObserved = Get-ActiveBucket
+# 模式边沿触发基线：启动时记录当前 proxy_mode，之后只在真实边沿触发偏好对齐/回切。
+$script:lastObservedMode = Get-ProxyModeNow
 $anchorText = @{}
 foreach ($k in @($ledger.samples.Keys)) { $anchorText[$k] = Get-ResetAnchorHour $ledger $k }
 $ladderText = (@($LadderHours | ForEach-Object { [string]$_ + 'h' }) -join '>') + '>' + [string]$LadderFloorMin + 'm'
@@ -1285,12 +1300,15 @@ function Invoke-SwitchAfterDeadTunnel([string]$Dead, $Ledger, [long]$Now) {
 # ============================================================================
 # 热点/校园模式偏好桶（2026-12-25，docs\bugs.md #23）
 # ============================================================================
-# proxy_mode=quota（热点/非校园）：只有额度主机走隧道，对齐到 CFST_HOTSPOT_PREFER_BUCKET
-#   （默认 aliyun）——单跳稳定，不需要校园网的 mux 心跳；要求偏好桶身份 OK、未被台账
-#   挡住、端口在监听且出口可达，否则维持当前桶。
-# proxy_mode=proxy（回到校园）：如果当前还停在热点偏好桶上，自动切回顺序更靠前的可用桶，
-#   避免一直粘在 aliyun 上；手动切到其它桶不动。
-$script:lastHotspotTry = [datetime]::MinValue
+# 只在“模式边沿”触发，模式稳定时绝不反复拉桶——否则校园手动 -SwitchBucket aliyun
+# 或热点手动 -SwitchBucket hk-b 会在 30s/120s 后被守护强行拉回。
+#   * 进入 quota（prev != quota -> quota）：只有额度主机走隧道，对齐到
+#     CFST_HOTSPOT_PREFER_BUCKET（默认 aliyun）——单跳稳定，不需要校园网的 mux 心跳；
+#     要求偏好桶身份 OK、未被台账挡住、端口在监听且出口可达，否则维持当前桶。
+#   * quota -> proxy（回到校园）：若当前仍停在热点偏好桶上，切回顺序更靠前的可用桶，
+#     避免一直粘在 aliyun 上；候选桶还必须 Get-BucketEgress 非空，防止端口在听但
+#     出口不通的桶把健康桶顶掉。
+# lastObservedMode 由守护启动时记录、主循环每轮更新；读不到/异常保持旧值，不造假边沿。
 $script:lastHotspotNote = [datetime]::MinValue
 function Write-HotspotNote([string]$Msg) {
   if (((Get-Date) - $script:lastHotspotNote).TotalSeconds -ge 600) {
@@ -1299,72 +1317,93 @@ function Write-HotspotNote([string]$Msg) {
   }
 }
 
-function Invoke-HotspotPreference($Ledger) {
-  $m = ''
-  try {
-    if (Test-Path $modeFile) { $m = ([System.IO.File]::ReadAllText($modeFile)).Trim().ToLower() }
-  } catch { }
+# 进入 quota 边沿：把当前桶对齐到热点偏好桶；返回是否实际切换。
+# 偏好桶必须未被跳过、台账未挡、身份 OK、端口在监听且出口可达，否则维持当前桶。
+function Invoke-HotspotEnterQuota($Ledger, [string]$Cur, [long]$Now) {
+  if ($Cur -eq $HotspotPrefer) { return $false }
+  if ($SkipBuckets -contains $HotspotPrefer) { return $false }
+  if (Test-LedgerBlocked $Ledger $HotspotPrefer $Now) { return $false }
+  if (-not (Test-BucketIdentity $HotspotPrefer).Ok) { return $false }
+  $port = [int]$BucketPorts[$HotspotPrefer]
+  if (-not $port) { return $false }
+  # 端口没在听先拉起本地隧道，再复查监听状态。
+  if (-not (Test-PortListening $port)) {
+    if ($HotspotPrefer -ne 'us') { Ensure-HkTunnel $HotspotPrefer | Out-Null; Start-Sleep -Seconds 2 }
+    if (-not (Test-PortListening $port)) {
+      Write-HotspotNote ("[HOTSPOT] 偏好桶 {0} 隧道口 {1} 未监听 → 暂不切换（当前 {2}）" -f $HotspotPrefer, $port, $Cur)
+      return $false
+    }
+  }
+  if (-not (Get-BucketEgress $HotspotPrefer)) {
+    Write-HotspotNote ("[HOTSPOT] 偏好桶 {0} 出口不可达 → 暂不切换（当前 {1}）" -f $HotspotPrefer, $Cur)
+    return $false
+  }
+  Set-ActiveBucket $HotspotPrefer
+  $script:lastBucketObserved = $HotspotPrefer
+  $script:lastSwitchAt = Get-Date
+  $script:failedBuckets.Clear()
+  Write-Log ("[HOTSPOT] proxy_mode=quota → 对齐热点偏好桶 {0}（出口可达，端口 {1}），原桶 {2}" -f $HotspotPrefer, $port, $Cur)
+  Invoke-ShimRecycle "热点模式对齐到 $HotspotPrefer" | Out-Null
+  return $true
+}
+
+# quota -> proxy 边沿：若当前仍停在热点偏好桶，切回顺序更靠前的可用桶。
+# 候选桶除端口监听外还必须 Get-BucketEgress 非空，避免坏桶把健康桶顶掉。
+function Invoke-HotspotLeaveQuota($Ledger, [string]$Cur, [long]$Now) {
+  if ($Cur -ne $HotspotPrefer) { return $false }
+  $idx = [Array]::IndexOf($BucketOrder, $Cur)
+  if ($idx -le 0) { return $false }
+  $target = $null
+  for ($i = 0; $i -lt $idx; $i++) {
+    $cand = $BucketOrder[$i]
+    if ($SkipBuckets -contains $cand) { continue }
+    if (Test-LedgerBlocked $Ledger $cand $Now) { continue }
+    if (-not (Test-BucketIdentity $cand).Ok) { continue }
+    $cport = [int]$BucketPorts[$cand]
+    if (-not $cport) { continue }
+    if (-not (Test-PortListening $cport)) {
+      if ($cand -ne 'us') { Ensure-HkTunnel $cand | Out-Null; Start-Sleep -Seconds 2 }
+      if (-not (Test-PortListening $cport)) { continue }
+    }
+    # 端口在听不等于出口可用：必须实际拿到出口 IP 才允许回切，否则会把健康桶顶掉。
+    if (-not (Get-BucketEgress $cand)) { continue }
+    $target = $cand
+    break
+  }
+  if (-not $target) {
+    Write-HotspotNote ("[CAMPUS] proxy_mode=proxy，但当前桶 {0} 之前没有可用桶（台账/身份/端口/出口）→ 暂留 {0}" -f $Cur)
+    return $false
+  }
+  Set-ActiveBucket $target
+  $script:lastBucketObserved = $target
+  $script:lastSwitchAt = Get-Date
+  $script:failedBuckets.Clear()
+  Write-Log ("[CAMPUS] proxy_mode=proxy → 离开热点偏好桶 {0}，切回更高优先级可用桶 {1}" -f $Cur, $target)
+  Invoke-ShimRecycle "回校园切回 $target" | Out-Null
+  return $true
+}
+
+# 模式边沿触发的偏好桶对齐/回切。传入 -Mode/-PrevMode 时由主循环负责推进
+# lastObservedMode；只传 $Ledger 时自行读模式文件并推进，便于离线单测/兼容旧调用。
+function Invoke-HotspotPreference($Ledger, [string]$Mode = '', [string]$PrevMode = '') {
+  if (-not $PSBoundParameters.ContainsKey('Mode')) {
+    $Mode = Get-ProxyModeNow
+    if (-not $Mode) { return $false }
+    $PrevMode = [string]$script:lastObservedMode
+    $script:lastObservedMode = $Mode
+  } elseif (-not $PSBoundParameters.ContainsKey('PrevMode')) {
+    $PrevMode = [string]$script:lastObservedMode
+  }
+  # 无前态（首次观测/上次读取失败）或模式未变化：绝不再触发偏好动作。
+  if (-not $Mode -or -not $PrevMode -or $PrevMode -eq $Mode) { return $false }
   if (-not $HotspotPrefer) { return $false }
   $cur = Get-ActiveBucket
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  if ($m -eq 'quota') {
-    if ($cur -eq $HotspotPrefer) { return $false }
-    if (((Get-Date) - $script:lastHotspotTry).TotalSeconds -lt 120) { return $false }
-    $script:lastHotspotTry = Get-Date
-    if ($SkipBuckets -contains $HotspotPrefer) { return $false }
-    if (Test-LedgerBlocked $Ledger $HotspotPrefer $now) { return $false }
-    if (-not (Test-BucketIdentity $HotspotPrefer).Ok) { return $false }
-    $port = [int]$BucketPorts[$HotspotPrefer]
-    if (-not $port) { return $false }
-    if (-not (Test-PortListening $port)) {
-      if ($HotspotPrefer -ne 'us') { Ensure-HkTunnel $HotspotPrefer | Out-Null; Start-Sleep -Seconds 2 }
-      if (-not (Test-PortListening $port)) {
-        Write-HotspotNote ("[HOTSPOT] 偏好桶 {0} 隧道口 {1} 未监听 → 暂不切换（当前 {2}）" -f $HotspotPrefer, $port, $cur)
-        return $false
-      }
-    }
-    if (-not (Get-BucketEgress $HotspotPrefer)) {
-      Write-HotspotNote ("[HOTSPOT] 偏好桶 {0} 出口不可达 → 暂不切换（当前 {1}）" -f $HotspotPrefer, $cur)
-      return $false
-    }
-    Set-ActiveBucket $HotspotPrefer
-    $script:lastBucketObserved = $HotspotPrefer
-    $script:lastSwitchAt = Get-Date
-    $script:failedBuckets.Clear()
-    Write-Log ("[HOTSPOT] proxy_mode=quota → 对齐热点偏好桶 {0}（出口可达，端口 {1}），原桶 {2}" -f $HotspotPrefer, $port, $cur)
-    Invoke-ShimRecycle "热点模式对齐到 $HotspotPrefer" | Out-Null
-    return $true
+  if ($PrevMode -ne 'quota' -and $Mode -eq 'quota') {
+    return (Invoke-HotspotEnterQuota $Ledger $cur $now)
   }
-  if ($m -eq 'proxy') {
-    if ($cur -ne $HotspotPrefer) { return $false }
-    $idx = [Array]::IndexOf($BucketOrder, $cur)
-    if ($idx -le 0) { return $false }
-    $target = $null
-    for ($i = 0; $i -lt $idx; $i++) {
-      $cand = $BucketOrder[$i]
-      if ($SkipBuckets -contains $cand) { continue }
-      if (Test-LedgerBlocked $Ledger $cand $now) { continue }
-      if (-not (Test-BucketIdentity $cand).Ok) { continue }
-      $cport = [int]$BucketPorts[$cand]
-      if (-not $cport) { continue }
-      if (-not (Test-PortListening $cport)) {
-        if ($cand -ne 'us') { Ensure-HkTunnel $cand | Out-Null; Start-Sleep -Seconds 2 }
-        if (-not (Test-PortListening $cport)) { continue }
-      }
-      $target = $cand
-      break
-    }
-    if (-not $target) {
-      Write-HotspotNote ("[CAMPUS] proxy_mode=proxy，但当前桶 {0} 之前没有可用桶（台账/身份/端口）→ 暂留 {0}" -f $cur)
-      return $false
-    }
-    Set-ActiveBucket $target
-    $script:lastBucketObserved = $target
-    $script:lastSwitchAt = Get-Date
-    $script:failedBuckets.Clear()
-    Write-Log ("[CAMPUS] proxy_mode=proxy → 离开热点偏好桶 {0}，切回更高优先级可用桶 {1}" -f $cur, $target)
-    Invoke-ShimRecycle "回校园切回 $target" | Out-Null
-    return $true
+  if ($PrevMode -eq 'quota' -and $Mode -eq 'proxy') {
+    return (Invoke-HotspotLeaveQuota $Ledger $cur $now)
   }
   return $false
 }
@@ -1426,8 +1465,16 @@ try {
         }
       }
     } catch { }
-    # 热点/校园模式偏好桶（quota 对齐偏好桶；回 proxy 时离开偏好桶）
-    Invoke-HotspotPreference $ledger | Out-Null
+    # 热点/校园模式偏好桶：仅模式边沿触发（进入 quota 对齐偏好桶；quota->proxy 回切）。
+    # 读不到/异常保持 lastObservedMode 不变，避免一次读失败制造假边沿把人工切桶拉回。
+    $m = Get-ProxyModeNow
+    if ($m) {
+      $prevMode = [string]$script:lastObservedMode
+      if ($prevMode -ne $m) {
+        Invoke-HotspotPreference $ledger -Mode $m -PrevMode $prevMode | Out-Null
+      }
+      $script:lastObservedMode = $m
+    }
     $delta = Read-LogDelta -Path $OpenCodeLog -Offset $offset -Pending $pending
     $offset = $delta.Offset
     $pending = $delta.Pending

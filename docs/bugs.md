@@ -479,11 +479,13 @@ us   (10808) : 204 1.6s  | 204 1.2s  | 204 1.2s      ← 但 us 额度已用完
    `Watch-OpencodeProxy.ps1` 每轮检查到期并自动删锁、触发一次 `lock-expired` AutoDetect；
    `Status` 同时显示热点模式与锁状态。
 7. **热点偏好桶**：`Watch-Quota.ps1` 新增 `CFST_HOTSPOT_PREFER_BUCKET`（默认 `aliyun`，
-   显式留空禁用），`quota` 模式下对齐到该桶（须身份 OK、未入台账、端口监听、出口可达）；
-   回到 `proxy` 时若仍停在该桶则让位给更高优先级的可用桶。
+   显式留空禁用），仅在模式边沿触发：进入 `quota` 时对齐到该桶（须身份 OK、未入台账、
+   端口监听、出口可达）；`quota -> proxy` 且仍停在该桶时，让位给更高优先级且
+   `Get-BucketEgress` 非空的可用桶。模式稳定时不重复触发，避免把人工切桶拉回。
+   人工 `-SwitchBucket` 的回收用 `Invoke-ShimRecycle -Force` 跳过 10 分钟频控。
 8. **心跳并发按出口边数封顶**（`Keep-Mux-Alive.ps1`）：`min($Concurrency, max(2, edge_count))`，
    `edge_count` 读 `data\egress_pool.json`（退回节点 IP 数），单出口桶不再被 30 路打满，
-   本轮分母仍随实际并发 `$roundConc` 走。
+   本轮分母仍随实际并发 `$roundConc` 走；`Get-BucketEdgeCount` 按池文件 mtime 缓存解析映射。
 
 **教训**：
 

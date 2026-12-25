@@ -123,7 +123,7 @@
 
 **冷启动爬坡（2026-12-24）**：切桶 / 隧道重载 / 守卫恢复 / 换血之后，30 路同时新建就是几十次 TLS 握手（实测 hk-b `newconn=311`），等于主动给校园网 DPI 递刀。所以 `Start-Warmup` 把并发按 `8 → 16 → 30` 爬坡，并且**健康快照的分母跟着本轮并发走** —— 否则 8 路全成功会被 shim 读成 `8/30`，当场把好隧道判坏。
 
-**出口边数封顶（2026-12-25）**：每轮并发还要按 `data\egress_pool.json` 的 `edge_count` 封顶为 `min($Concurrency, max(2, edge_count))`（池读不到退回节点 IP 数）。校园 `us`/`hk-a`/`hk-b` 是 30 个边，仍 30 路；单出口的 `aliyun`（`edge_count=1`）只跑 2 路，既保留最小健康样本，也不再把同一出口打满，分母 `$total` 仍随实际并发 `$roundConc` 走。
+**出口边数封顶（2026-12-25）**：每轮并发还要按 `data\egress_pool.json` 的 `edge_count` 封顶为 `min($Concurrency, max(2, edge_count))`（池读不到退回节点 IP 数）。校园 `us`/`hk-a`/`hk-b` 是 30 个边，仍 30 路；单出口的 `aliyun`（`edge_count=1`）只跑 2 路，既保留最小健康样本，也不再把同一出口打满，分母 `$total` 仍随实际并发 `$roundConc` 走。`Get-BucketEdgeCount` 按池文件路径 + `LastWriteTimeUtc` 缓存 `bucket -> edge_count` 映射，仅 mtime 变化才重读解析，避免每 3 秒心跳重复读盘。
 
 另**每轮**（不是每 10 轮）覆盖写一份 `data\tunnel_health`（`<epoch 秒> <ok> <total> <alive> <running|paused> <bucket>`，无 BOM），供 `Proxy-Shim.py` 逐连接判读——它是 opencode 的唯一出口，靠这份快照才能在"隧道活着但不干活"时几十秒内改走直连。心跳暂停/等待时写 `paused`，shim 把它当"未知"处理。
 
@@ -385,7 +385,7 @@ opencode 免费额度耗尽时自动换源 IP。
 
 - 单实例互斥量 `Local\CFST-QuotaWatch`。
 - 启动时把读取偏移置到 opencode 日志末尾（历史错误不误触发），每 `CFST_QUOTA_WATCH_INTERVAL`（默认 30s）增量匹配 `Free usage limit reached` / `AI.Error.QuotaExceeded`。
-- **只在 `data\proxy_mode` 非 `direct` 时切桶**：`proxy`（校园，全量隧道）与 `quota`（热点，仅额度主机走隧道）都要守住额度切换；只有明确 `direct`（全直连）才跳过。额度错误分支末尾统一调 `Invoke-ShimRecycle`（`data\shim_recycle` 序号 +1，10 分钟内最多 3 次，时间戳记 `data\shim_recycle.hist`）——即使当前是 `direct` 也会回收连接（直连出口是共享 CGNAT IPv4 / 设备 IPv6，shim 在回收时翻转优先族）。
+- **只在 `data\proxy_mode` 非 `direct` 时切桶**：`proxy`（校园，全量隧道）与 `quota`（热点，仅额度主机走隧道）都要守住额度切换；只有明确 `direct`（全直连）才跳过。额度错误分支末尾统一调 `Invoke-ShimRecycle`（`data\shim_recycle` 序号 +1，10 分钟内最多 3 次，时间戳记 `data\shim_recycle.hist`）——即使当前是 `direct` 也会回收连接（直连出口是共享 CGNAT IPv4 / 设备 IPv6，shim 在回收时翻转优先族）。人工 `-SwitchBucket` 调 `Invoke-ShimRecycle -Force` 跳过该频控（仍递增序号并写历史），确保连续排障切桶时旧连接也会被回收。
 - 轮换顺序按 `egress_pool.json` 的 priority：`us → hk-a → hk-b → aliyun → us`（池不可用时按 `.env` 开关回退推导）；切本地 xray 桶前调 `Ensure-HkTunnel $next`，内部走 `Start-TunnelHK.ps1 -Ensure`（幂等，只在端口/进程/配置内容哈希漂移时重载；原先每次 `-Restart` 会把会话推倒重来，3 秒后的探针撞上冷启动的 `[FIRSTBYTE]` 超时，把好桶误判成"仍然耗尽"）。
 
 - **出口身份闸门 `Test-BucketIdentity`（2026-12-24）**：`us` 必须满足"内核 `binConfigs\config.json` 的 remarks=`CFST-AUTO-mux` 且节点是 IPv4"才算身份明确（xray 桶的配置由 Gen-Sub 自己生成，身份天然明确）。身份不明的桶**不作为切换目标、也不作为回滚目标**；只有所有候选都不明时才带 `[WARN]` 放行（绝不"无处可切"静默停摆）。为什么：10808 是"v2rayN 当前内核"的别名，那天它跑了 6.5 小时的别的配置，429 却按桶名把 `us` 锁了 16h。
@@ -435,7 +435,7 @@ R|member|epoch                                      复探恢复样本（每成�
 - **反向信号**：读 `data\tunnel_fail`（shim 写；`CFST_TUNNEL_FAIL_WINDOW_SEC=180` 内达 `CFST_TUNNEL_FAIL_TRIGGER=3` 次）→ **先自愈再判定**：`Start-TunnelHK -Ensure` 重载后复测，通了打 `[HEAL]` 不记台账，仍不通才记 `route`（`CFST_ROUTE_RETRY_MIN=30` 分钟）。`us` 不在这里重载 v2rayN（归提权任务 `CFST-Reload-Core`，两边同时重启只会互相打断 mux 会话）。
 
 - **隧道判死会直接换桶**（2026-12-24，`Invoke-SwitchAfterDeadTunnel`）：`[HEAL]` 重载后仍不可达 → 立刻换到下一个"身份明确 + 端口在监听 + 出口 IP 问得出来"的桶（`[SWITCH-ROUTE]`，两次之间至少隔 300s）。**不发额度探针** —— 这是链路问题，不该烧模型请求。为什么：原先只写 `route` 台账不换桶，`us` 从 12:51 起三次被判隧道不可达，6 小时没有任何自救动作。2026-12-25 起：当前桶已有未过期 route 记录时跳过重复 Ensure，但仍按节流调用 `Invoke-SwitchAfterDeadTunnel`（否则只能干等复探）。
-- **热点偏好桶（2026-12-25）**：`CFST_HOTSPOT_PREFER_BUCKET` 默认 `aliyun`（显式留空禁用）。`proxy_mode=quota` 时对齐到该桶（须不在跳过名单、台账未挡、身份 OK、端口监听、出口可达；120s 节流）；`proxy_mode=proxy` 时若当前停在偏好桶上，让位给顺序更靠前的可用桶。`-Status` 会打印热点偏好。
+- **热点偏好桶（2026-12-25，仅模式边沿触发）**：`CFST_HOTSPOT_PREFER_BUCKET` 默认 `aliyun`（显式留空禁用）。守护启动时记录 `data\proxy_mode`，主循环只在真实边沿动作：进入 `quota` 时对齐到偏好桶（须不在跳过名单、台账未挡、身份 OK、端口监听、出口可达）；`quota -> proxy` 且当前仍停在偏好桶上时，让位给顺序更靠前且 `Get-BucketEgress` 非空的可用桶。模式稳定时不重复触发，因此校园手动切到 `aliyun` 或热点手动切到 `hk-b` 不会被守护拉回；读不到/非法模式不推进基线，避免制造假边沿。`-Status` 会打印热点偏好。
 - **共用出口只查缓存**：`Set-QuotaLedger` 连带标记共用出口的 peer 时只读池快照/本进程已探缓存，不再同步 curl，避免一次记账拖死主循环。
 - **退避阶梯**：`CFST_QUOTA_LADDER_HOURS`（默认 `8,4,2,1`）→ 走完落到 `CFST_QUOTA_PROBE_FLOOR_MIN`（默认 45 分钟）。形状照着"每天重置一次 + 约 08:00 开始用、20:30 后不用"设计：20:00 判耗尽 → 探测点落在 04:00（在睡，顺延）→ 08:00 → 10:00 → 11:00 → 之后每 45 分钟。
 - **学重置时刻**：日志里没有可用字段（30MB 日志中 `retryAfterMs` / `reset at` 全 0 命中，端点也没有 `x-ratelimit-*` 头），所以每次 quota 复探成功存一个 `R` 样本；攒够 2 个即用中位数小时做锚点，下次直接睡到"锚点前 20 分钟"（最少等 45 分钟）；阶梯走得够久仍未恢复说明锚点过期，自动弃用回阶梯。

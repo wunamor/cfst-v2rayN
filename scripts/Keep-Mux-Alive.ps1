@@ -383,16 +383,36 @@ function Get-NodeIpsForBucket([string]$Bucket) {
 # 该桶的出口边数（Gen-Sub 写进 data\egress_pool.json 的 edge_count；池读不到退回节点 IP 数）。
 # 并发必须按边数封顶：aliyun 只有 1 个出口（edge_count=1），30 路并发只是把同一出口打满；
 # 校园 us/hk-a/hk-b 是 30 个边，保持 30 路不变。
+# 心跳每 3 秒调用一次而池 6 小时才换一次：按文件路径 + LastWriteTimeUtc 缓存
+# bucket->edge_count 映射，仅 mtime 变化才重新读盘和 ConvertFrom-Json。
+$script:EdgePoolCachePath = ''
+$script:EdgePoolCacheMtime = $null
+$script:EdgePoolCacheMap = @{}
+
 function Get-BucketEdgeCount([string]$Bucket) {
   $poolFile = Join-Path $ProjectRoot 'data\egress_pool.json'
   try {
     if (Test-Path $poolFile) {
-      $pj = [System.IO.File]::ReadAllText($poolFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
-      foreach ($m in @($pj.members)) {
-        if (('' + $m.id).ToLower() -ne $Bucket) { continue }
-        $ec = 0
-        if ([int]::TryParse(('' + $m.edge_count), [ref]$ec) -and $ec -gt 0) { return $ec }
+      $mt = (Get-Item $poolFile).LastWriteTimeUtc
+      if ($script:EdgePoolCachePath -ne $poolFile -or $script:EdgePoolCacheMtime -ne $mt -or $null -eq $script:EdgePoolCacheMap) {
+        $map = @{}
+        $pj = [System.IO.File]::ReadAllText($poolFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        foreach ($m in @($pj.members)) {
+          $id = ('' + $m.id).Trim().ToLower()
+          $ec = 0
+          if ($id -and [int]::TryParse(('' + $m.edge_count), [ref]$ec) -and $ec -gt 0) { $map[$id] = $ec }
+        }
+        $script:EdgePoolCacheMap = $map
+        $script:EdgePoolCachePath = $poolFile
+        $script:EdgePoolCacheMtime = $mt
       }
+      $key = ('' + $Bucket).Trim().ToLower()
+      if ($script:EdgePoolCacheMap.ContainsKey($key)) { return [int]$script:EdgePoolCacheMap[$key] }
+    } else {
+      # 池文件暂时缺失：清掉缓存，避免旧映射残留；继续走节点 IP 数兜底。
+      $script:EdgePoolCachePath = ''
+      $script:EdgePoolCacheMtime = $null
+      $script:EdgePoolCacheMap = @{}
     }
   } catch { }
   $ips = @(Get-NodeIpsForBucket $Bucket)

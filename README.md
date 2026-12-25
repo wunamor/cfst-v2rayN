@@ -94,7 +94,7 @@ Copy-Item .env.example .env
 | `CFST_SHIM_HEALTH_REAP_GAP` | 同一桶两次回收的最小间隔秒数 | `120` |
 | `CFST_OPENCODE_CAMPUS_SSID` | 校园网 SSID 名单（逗号分隔、忽略大小写）。**命中就写 `proxy`，其余写 `CFST_HOTSPOT_MODE` 指定的模式**——判据是网络身份，不是连通性。**同时决定心跳跑不跑**：只有 `proxy` 时 `Keep-Mux-Alive` 才跑；热点 `quota`/`direct` 都自动暂停（热点没必要保活整条隧道）。用别的 SSID 上校园网时记得加进来，否则心跳会误停 | `ZJPU-WLAN` |
 | `CFST_HOTSPOT_MODE` | 非校园网（热点/有线等）默认写入的 `proxy_mode`：`quota` = 仅额度主机（opencode.ai 及子域）走隧道、其余直连；`direct` = 全直连（旧行为）；`proxy` = 全走隧道 | `quota` |
-| `CFST_HOTSPOT_PREFER_BUCKET` | `proxy_mode=quota` 时优先对齐的额度桶（须身份 OK、未入台账、端口监听、出口可达；120s 节流）。显式留空 = 禁用偏好。回校园 `proxy` 时若停在偏好桶上会主动让位给顺序更靠前的可用桶 | `aliyun` |
+| `CFST_HOTSPOT_PREFER_BUCKET` | 仅在模式边沿触发：进入 `proxy_mode=quota` 时对齐到该额度桶（须身份 OK、未入台账、端口监听、出口可达）；`quota -> proxy` 且仍停在偏好桶上时让位给顺序更靠前且出口可达的桶。模式稳定时不重复触发，不会把人工切桶拉回。显式留空 = 禁用偏好 | `aliyun` |
 | `CFST_PROXY_WATCH` | `1` 启用常驻守护（`Start-ProxyWatch.vbs`，已挂启动目录），`0` 关闭 | `1` |
 | `CFST_PROXY_WATCH_INTERVAL` | 守护轮询间隔（秒）：网络名一变就重新判断；另外每轮体检 shim 端口，挂了自动捞回 | `10` |
 | `CFST_PROXY_WATCH_RESTART` | `1` 允许在**首次把 `HTTPS_PROXY` 迁到 shim 端口**时自动 `opencode service restart`（会中断当时的会话）。之后正常切网不再需要重启，这个开关基本不会再触发 | `1` |
